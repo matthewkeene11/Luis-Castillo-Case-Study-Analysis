@@ -1,0 +1,2300 @@
+---
+title: "Luis Castillo Study Code"
+output: pdf_document
+date: "2026-12-09"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+# =============================================================================
+# Case Study: What Happened to Former All-Star Luis Castillo?
+# R analysis script — Part 1, Causes 1-3, command maps, mistake-penalty models,
+# and a sample-trained "Stuff+" model
+#
+# Data (Baseball Savant Statcast Search exports, regular season):
+#   castillo_2023_2026.csv  (combined; checked against the four yearly files)
+#   castillo_2023.csv, castillo_2024.csv, castillo_2025.csv, castillo_2026.csv
+#   lord_2025_2026.csv
+#
+# Packages: tidyverse, gt, mgcv, lme4, effectsize, scales
+#   install.packages(c("tidyverse","gt","mgcv","lme4","effectsize","scales"))
+# =============================================================================
+
+library(tidyverse)
+library(gt)
+library(mgcv)
+library(lme4)
+library(effectsize)
+library(scales)
+
+# ---- 0. Settings -------------------------------------------------------------
+data_dir <- "data"          # folder holding the six CSVs — edit as needed
+fig_dir  <- "figures"
+tab_dir  <- "tables"
+dir.create(fig_dir, showWarnings = FALSE)
+dir.create(tab_dir, showWarnings = FALSE)
+
+trade_date <- as.Date("2026-08-01")   # SEA -> CWS
+il_date    <- as.Date("2026-09-24")   # right shoulder impingement IL
+
+theme_set(theme_minimal(base_size = 12))
+pitch_cols <- c(FF = "#D22D49", SI = "#FE9D00", SL = "#EEE716",
+                CH = "#1DBE3A", ST = "#DDB33A", FC = "#933F2C")
+
+# ---- 0.1 Load ----------------------------------------------------------------
+read_savant <- function(file) {
+  read_csv(file.path(data_dir, file), show_col_types = FALSE,
+           guess_max = 50000, na = c("", "NA", "null")) |>
+    mutate(across(c(release_speed, release_pos_x, release_pos_z, pfx_x, pfx_z,
+                    plate_x, plate_z, vx0, vy0, vz0, ax, ay, az, sz_top, sz_bot,
+                    launch_speed, launch_angle, release_spin_rate,
+                    release_extension, estimated_woba_using_speedangle,
+                    estimated_slg_using_speedangle, woba_value, woba_denom,
+                    delta_run_exp, arm_angle, spin_axis, bat_speed,
+                    attack_angle, hc_x, hc_y),
+                  as.numeric),
+           game_date = as.Date(game_date))
+}
+
+data_dir <- "/Users/matthewkeene11/Desktop/Career:Work/Castillo Project/Tables and Data"
+castillo_all <- read_savant("castillo_2023_2026.csv")
+castillo_yrs <- map_dfr(c("castillo_2023.csv", "castillo_2024.csv",
+                          "castillo_2025.csv", "castillo_2026.csv"), read_savant)
+lord_raw     <- read_savant("lord_2025_2026.csv")
+
+# Sanity check: combined file should equal the four yearly files
+key <- c("game_pk", "at_bat_number", "pitch_number")
+stopifnot(nrow(castillo_all) == nrow(castillo_yrs),
+          nrow(anti_join(castillo_all, castillo_yrs, by = key)) == 0)
+count(castillo_all, game_year)   # expect 3209 / 2867 / 2988 / 2372
+count(lord_raw, game_year)       # expect 2129 / 1476
+
+# ---- 0.2 Feature engineering -------------------------------------------------
+swing_desc <- c("swinging_strike", "swinging_strike_blocked", "foul", "foul_tip",
+                "hit_into_play", "foul_bunt", "missed_bunt", "bunt_foul_tip")
+whiff_desc <- c("swinging_strike", "swinging_strike_blocked", "foul_tip",
+                "missed_bunt")
+
+prep <- function(df, label) {
+  df |>
+    mutate(
+      pitcher_lab = label,
+      season      = game_year,
+      sgn         = if_else(p_throws == "R", -1, 1),   # flips to arm-side positive
+      ivb_in      = pfx_z * 12,
+      hb_arm_in   = pfx_x * 12 * sgn,
+      plate_x_arm = plate_x * sgn,                      # + = pitcher's arm side
+      rel_side_ft = release_pos_x * sgn,
+      # Vertical approach angle at the front of the plate (y = 17/12 ft)
+      vy_f  = -sqrt(vy0^2 - 2 * ay * (50 - 17/12)),
+      t_f   = (vy_f - vy0) / ay,
+      vz_f  = vz0 + az * t_f,
+      vaa   = -atan(vz_f / vy_f) * 180 / pi,
+      # Location relative to each batter's zone (0 = bottom, 1 = top)
+      z_norm  = (plate_z - sz_bot) / (sz_top - sz_bot),
+      in_zone = zone %in% 1:9,
+      # Savant-style attack zones (approximate)
+      heart   = abs(plate_x) <= 0.558 & abs(z_norm - 0.5) <= 0.335,
+      shadow  = !heart & abs(plate_x) <= 1.108 & abs(z_norm - 0.5) <= 0.665,
+      horiz_bin = case_when(plate_x_arm >  0.28 ~ "Arm side",
+                            plate_x_arm < -0.28 ~ "Glove side",
+                            TRUE                ~ "Middle"),
+      horiz_bin = factor(horiz_bin, c("Arm side", "Middle", "Glove side")),
+      # Outcomes
+      swing  = description %in% swing_desc,
+      whiff  = description %in% whiff_desc,
+      csw    = whiff | description == "called_strike",
+      chase  = swing & !in_zone,
+      bbe    = description == "hit_into_play" & !is.na(launch_speed),
+      hard_hit = bbe & launch_speed >= 95,
+      gb     = bbe & bb_type == "ground_ball",
+      xwoba_con = if_else(bbe, estimated_woba_using_speedangle, NA_real_),
+      pa_end = coalesce(woba_denom, 0) == 1,
+      xwoba_pa = case_when(pa_end & bbe ~ estimated_woba_using_speedangle,
+                           pa_end       ~ woba_value,
+                           TRUE         ~ NA_real_),
+      is_k   = str_detect(coalesce(events, ""), "strikeout"),
+      is_bb  = events %in% c("walk"),
+      run_value = -delta_run_exp,   # pitcher's perspective (+ = good)
+      count_bucket = case_when(balls == 0 & strikes == 0 ~ "0-0",
+                               strikes == 2              ~ "Two strikes",
+                               balls > strikes           ~ "Behind",
+                               strikes > balls           ~ "Ahead",
+                               TRUE                      ~ "Even"),
+      pitch_team = if_else(inning_topbot == "Top", home_team, away_team),
+      home_game  = pitch_team == home_team,
+      month      = floor_date(game_date, "month"),
+      pitch_group = case_when(pitch_type %in% c("FF", "SI", "FC") ~ "Fastball",
+                              pitch_type %in% c("SL", "ST", "CU", "KC", "SV") ~ "Breaking",
+                              pitch_type %in% c("CH", "FS") ~ "Offspeed",
+                              TRUE ~ NA_character_)
+    ) |>
+    select(-vy_f, -t_f, -vz_f)
+}
+
+castillo <- prep(castillo_all, "Castillo")
+lord     <- prep(lord_raw, "Lord")
+both     <- bind_rows(castillo, lord)
+
+# Helper: Cohen's h for two proportions
+cohens_h_manual <- function(p1, p2) 2 * asin(sqrt(p1)) - 2 * asin(sqrt(p2))
+
+# Helper: pitch-type summary used throughout
+pitch_summary <- function(df) {
+  df |>
+    summarise(
+      n        = n(),
+      velo     = mean(release_speed, na.rm = TRUE),
+      ivb      = mean(ivb_in, na.rm = TRUE),
+      hb_arm   = mean(hb_arm_in, na.rm = TRUE),
+      spin     = mean(release_spin_rate, na.rm = TRUE),
+      arm_ang  = mean(arm_angle, na.rm = TRUE),
+      rel_z    = mean(release_pos_z, na.rm = TRUE),
+      ext      = mean(release_extension, na.rm = TRUE),
+      vaa      = mean(vaa, na.rm = TRUE),
+      zone_pct = mean(in_zone),
+      heart_pct = mean(heart, na.rm = TRUE),
+      whiff_pct = sum(whiff) / sum(swing),
+      csw_pct  = mean(csw),
+      chase_pct = sum(chase) / sum(!in_zone),
+      gb_pct   = sum(gb) / sum(bbe),
+      hh_pct   = sum(hard_hit) / sum(bbe),
+      xwoba    = mean(xwoba_pa, na.rm = TRUE),
+      xwoba_con = mean(xwoba_con, na.rm = TRUE),
+      rv       = sum(run_value, na.rm = TRUE),
+      .groups  = "drop"
+    )
+}
+
+# =============================================================================
+# PART 1 — The Two-Step Decline (2023-2026)
+# =============================================================================
+
+# ---- 1.1 Season-level table: pitch-data rates + FanGraphs model values ------
+season_rates <- castillo |>
+  group_by(season) |>
+  summarise(
+    pitches = n(),
+    PA      = sum(pa_end),
+    K_pct   = sum(is_k) / sum(pa_end),
+    BB_pct  = sum(is_bb) / sum(pa_end),
+    CSW_pct = mean(csw),
+    SwStr_pct = mean(whiff),
+    GB_pct  = sum(gb) / sum(bbe),
+    xwOBA   = mean(xwoba_pa, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  mutate(K_BB_pct = K_pct - BB_pct)
+
+# Values copied from FanGraphs (Luis Castillo player page, retrieved Dec 2026).
+# Statcast-derived rates above will differ slightly from FanGraphs' (e.g., CSW).
+fg <- tribble(
+  ~season, ~ERA, ~FIP, ~xFIP, ~SIERA, ~Stuff_plus, ~Location_plus, ~Pitching_plus,
+  2023,    3.34, 3.81, 3.81,  3.74,   107,         101,            107,
+  2024,    3.64, 3.91, 3.82,  3.79,   103,         103,            105,
+  2025,    3.54, 3.88, 4.09,  4.03,    98,         107,            103,
+  2026,    5.85, 5.04, 4.67,  4.49,    96,         108,            102
+)
+
+fg_pitch_stuff <- tribble(
+  ~season, ~pitch_type, ~fg_stuff_plus,
+  2023, "FF", 107, 2023, "SI", 100, 2023, "SL", 117, 2023, "CH", 100,
+  2024, "FF",  99, 2024, "SI",  98, 2024, "SL", 119, 2024, "CH",  96,
+  2025, "FF", 102, 2025, "SI",  87, 2025, "SL", 108, 2025, "CH",  83,
+  2026, "FF",  96, 2026, "SI",  93, 2026, "SL", 103, 2026, "CH",  83
+)
+
+tbl_season <- season_rates |>
+  left_join(fg, by = "season") |>
+  select(season, ERA, FIP, xFIP, SIERA, K_pct, BB_pct, K_BB_pct, CSW_pct,
+         SwStr_pct, GB_pct, xwOBA, Stuff_plus, Location_plus, Pitching_plus) |>
+  gt() |>
+  tab_header(title = "Luis Castillo, 2023-2026",
+             subtitle = "Rates from Statcast pitch data; ERA estimators and Stuff+/Location+ from FanGraphs") |>
+  fmt_percent(columns = c(K_pct, BB_pct, K_BB_pct, CSW_pct, SwStr_pct, GB_pct), decimals = 1) |>
+  fmt_number(columns = c(ERA, FIP, xFIP, SIERA), decimals = 2) |>
+  fmt_number(columns = xwOBA, decimals = 3) |>
+  cols_label(season = "Season", K_pct = "K%", BB_pct = "BB%", K_BB_pct = "K-BB%",
+             CSW_pct = "CSW%", SwStr_pct = "SwStr%", GB_pct = "GB%",
+             Stuff_plus = "Stuff+", Location_plus = "Location+",
+             Pitching_plus = "Pitching+") |>
+  data_color(columns = c(K_BB_pct, Stuff_plus), palette = "RdYlGn")
+tbl_season
+gtsave(tbl_season, file.path(tab_dir, "part1_season_table.html"))
+
+# ---- 1.2 Pitch-type table by season -----------------------------------------
+pitch_by_year <- castillo |>
+  filter(pitch_type %in% c("FF", "SI", "SL", "CH")) |>
+  group_by(season, pitch_type) |>
+  pitch_summary() |>
+  group_by(season) |>
+  mutate(usage = n / sum(n)) |>
+  ungroup() |>
+  left_join(fg_pitch_stuff, by = c("season", "pitch_type"))
+
+tbl_pitch <- pitch_by_year |>
+  select(pitch_type, season, usage, velo, ivb, hb_arm, arm_ang, vaa,
+         whiff_pct, xwoba, rv, fg_stuff_plus) |>
+  arrange(factor(pitch_type, c("FF", "SI", "SL", "CH")), season) |>
+  gt(groupname_col = "pitch_type") |>
+  tab_header(title = "Castillo arsenal by season",
+             subtitle = "Movement in inches (arm-side positive); RV = sum of -delta_run_exp; Stuff+ from FanGraphs") |>
+  fmt_percent(columns = c(usage, whiff_pct), decimals = 1) |>
+  fmt_number(columns = c(velo, ivb, hb_arm, arm_ang, vaa, rv), decimals = 1) |>
+  fmt_number(columns = xwoba, decimals = 3) |>
+  cols_label(season = "Season", usage = "Usage", velo = "Velo", ivb = "IVB",
+             hb_arm = "HB (arm)", arm_ang = "Arm angle", vaa = "VAA",
+             whiff_pct = "Whiff%", xwoba = "xwOBA", rv = "RV",
+             fg_stuff_plus = "Stuff+")
+tbl_pitch
+gtsave(tbl_pitch, file.path(tab_dir, "part1_pitch_by_year.html"))
+
+# ---- 1.3 Movement stability plot with 95% ellipses ---------------------------
+p_move <- castillo |>
+  filter(pitch_type %in% c("FF", "SI", "SL", "CH")) |>
+  ggplot(aes(hb_arm_in, ivb_in, colour = factor(season))) +
+  geom_point(alpha = 0.06, size = 0.6) +
+  stat_ellipse(level = 0.95, linewidth = 0.9) +
+  geom_hline(yintercept = 0, colour = "grey60") +
+  geom_vline(xintercept = 0, colour = "grey60") +
+  facet_wrap(~ factor(pitch_type, c("FF", "SI", "SL", "CH")), nrow = 1) +
+  coord_cartesian(xlim = c(-12, 25), ylim = c(-10, 20)) +   # trims a few tracking outliers
+  scale_colour_viridis_d(end = 0.9) +
+  labs(title = "Castillo pitch movement by season",
+       subtitle = "Fastball shapes settle after 2024; the slider shifts up in 2026",
+       x = "Horizontal break, arm side (in)", y = "Induced vertical break (in)",
+       colour = "Season")
+p_move
+ggsave(file.path(fig_dir, "part1_movement_ellipses.png"), p_move, width = 12, height = 4.5, dpi = 300)
+
+# ---- 1.4 Tests: CSW% and SwStr% across seasons --------------------------------
+# (a) Pitch-level two-proportion tests with Cohen's h
+prop_compare <- function(df, var, y1, y2) {
+  a <- df |> filter(season == y1); b <- df |> filter(season == y2)
+  x <- c(sum(a[[var]]), sum(b[[var]])); n <- c(nrow(a), nrow(b))
+  pt <- prop.test(x, n)
+  tibble(metric = var, comparison = paste(y1, "vs", y2),
+         p1 = x[1] / n[1], p2 = x[2] / n[2],
+         cohens_h = cohens_h_manual(x[1] / n[1], x[2] / n[2]),
+         chisq = unname(pt$statistic), p_value = pt$p.value)
+}
+
+prop_results <- bind_rows(
+  prop_compare(castillo, "csw",   2023, 2026),
+  prop_compare(castillo, "csw",   2025, 2026),
+  prop_compare(castillo, "whiff", 2023, 2026),
+  prop_compare(castillo, "whiff", 2025, 2026)
+)
+prop_results
+# Rule of thumb for |h|: 0.2 small, 0.5 medium, 0.8 large.
+
+# (b) Robustness: pitches within a game are not independent.
+#     Mixed-effects logistic model with a random intercept for each game.
+m_csw <- glmer(csw ~ factor(season) + (1 | game_pk), data = castillo,
+               family = binomial)
+summary(m_csw)
+exp(fixef(m_csw))   # odds ratios vs 2023
+
+m_whiff <- glmer(whiff ~ factor(season) + (1 | game_pk), data = castillo,
+                 family = binomial)
+summary(m_whiff)
+
+# (c) Game-level comparison (each start = one observation)
+game_rates <- castillo |>
+  group_by(season, game_pk, game_date) |>
+  summarise(pitches = n(), csw = mean(csw), swstr = mean(whiff), .groups = "drop") |>
+  filter(pitches >= 40)
+kruskal.test(csw ~ factor(season), data = game_rates)
+pairwise.wilcox.test(game_rates$csw, game_rates$season, p.adjust.method = "holm", exact = FALSE)
+
+p_game_csw <- ggplot(game_rates, aes(factor(season), csw)) +
+  geom_boxplot(outlier.shape = NA, fill = "grey90") +
+  geom_jitter(width = 0.15, alpha = 0.5) +
+  scale_y_continuous(labels = percent) +
+  labs(title = "CSW% by start", x = NULL, y = "CSW%")
+ggsave(file.path(fig_dir, "part1_csw_by_start.png"), p_game_csw, width = 6, height = 4.5, dpi = 300)
+
+# =============================================================================
+# CAUSE 1 — Location drift: the sinker moved off the arm side (vs. Brad Lord)
+# =============================================================================
+
+sinkers <- both |> filter(pitch_type == "SI")
+
+# ---- C1.1 Castillo vs Lord sinker table -------------------------------------
+tbl_si <- sinkers |>
+  filter(season >= 2025) |>
+  group_by(pitcher_lab, season) |>
+  pitch_summary() |>
+  left_join(
+    sinkers |> filter(season >= 2025) |>
+      group_by(pitcher_lab, season) |>
+      summarise(arm_side_pct = mean(horiz_bin == "Arm side"),
+                glove_side_pct = mean(horiz_bin == "Glove side"),
+                shadow_pct = mean(shadow, na.rm = TRUE), .groups = "drop"),
+    by = c("pitcher_lab", "season")) |>
+  select(pitcher_lab, season, n, velo, ivb, hb_arm, ext, rel_z, arm_ang,
+         zone_pct, heart_pct, shadow_pct, arm_side_pct, glove_side_pct,
+         gb_pct, hh_pct, xwoba, xwoba_con) |>
+  gt(groupname_col = "pitcher_lab") |>
+  tab_header(title = "Sinker comparison: Castillo vs. Brad Lord (2025-2026)") |>
+  fmt_number(columns = c(velo, ivb, hb_arm, arm_ang), decimals = 1) |>
+  fmt_number(columns = c(ext, rel_z), decimals = 2) |>
+  fmt_percent(columns = c(zone_pct, heart_pct, shadow_pct, arm_side_pct,
+                          glove_side_pct, gb_pct, hh_pct), decimals = 1) |>
+  fmt_number(columns = c(xwoba, xwoba_con), decimals = 3)
+tbl_si
+gtsave(tbl_si, file.path(tab_dir, "cause1_sinker_vs_lord.html"))
+
+# ---- C1.2 Horizontal location shares -----------------------------------------
+si_groups <- sinkers |>
+  mutate(group = case_when(pitcher_lab == "Castillo" ~ paste("Castillo", season),
+                           TRUE ~ paste("Lord", season)))
+
+p_horiz <- si_groups |>
+  count(group, horiz_bin) |>
+  group_by(group) |> mutate(share = n / sum(n)) |> ungroup() |>
+  ggplot(aes(group, share, fill = horiz_bin)) +
+  geom_col(width = 0.7) +
+  geom_text(aes(label = percent(share, 1)), position = position_stack(vjust = 0.5),
+            size = 3.2) +
+  scale_y_continuous(labels = percent) +
+  scale_fill_manual(values = c("Arm side" = "#2166AC", "Middle" = "grey75",
+                               "Glove side" = "#B2182B")) +
+  labs(title = "Where the sinker crossed the plate (horizontal thirds)",
+       subtitle = "Arm side = in on right-handed hitters for a RHP",
+       x = NULL, y = "Share of sinkers", fill = NULL) +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+p_horiz
+ggsave(file.path(fig_dir, "cause1_horizontal_share.png"), p_horiz, width = 9, height = 5, dpi = 300)
+
+# ---- C1.3 Chi-square + Cramér's V ------------------------------------------
+# Castillo 2023-25 vs 2026
+tab_period <- sinkers |>
+  filter(pitcher_lab == "Castillo") |>
+  mutate(period = if_else(season == 2026, "2026", "2023-25")) |>
+  with(table(period, horiz_bin))
+tab_period
+chisq.test(tab_period)
+cramers_v(tab_period)
+
+# Castillo 2026 vs Lord 2026
+tab_vs_lord <- sinkers |>
+  filter(season == 2026) |>
+  with(table(pitcher_lab, horiz_bin))
+chisq.test(tab_vs_lord)
+cramers_v(tab_vs_lord)
+
+# ---- C1.4 Location density maps (catcher's view, arm side to the right) ----
+zone_box <- annotate("rect", xmin = -0.83, xmax = 0.83, ymin = 1.5, ymax = 3.5,
+                     fill = NA, colour = "black")
+
+p_si_density <- si_groups |>
+  filter(group %in% c("Castillo 2024", "Castillo 2025", "Castillo 2026", "Lord 2026")) |>
+  ggplot(aes(plate_x_arm, plate_z)) +
+  stat_density_2d_filled(contour_var = "ndensity", bins = 8, show.legend = FALSE) +
+  zone_box +
+  coord_fixed(xlim = c(-2, 2), ylim = c(0.5, 4.5)) +
+  facet_wrap(~ group, nrow = 1) +
+  labs(title = "Sinker location density", x = "← glove side   |   arm side →  (ft)",
+       y = "Height (ft)")
+p_si_density
+ggsave(file.path(fig_dir, "cause1_sinker_density.png"), p_si_density, width = 12, height = 4.5, dpi = 300)
+
+# ---- C1.5 GAM: expected damage (xwOBA on contact) by location --------------
+# Trained on all Castillo fastball contact 2023-26 (FF + SI) to give enough BBE.
+fb_bbe <- castillo |>
+  filter(pitch_type %in% c("FF", "SI"), bbe, !is.na(xwoba_con)) |>
+  mutate(pitch_type = factor(pitch_type))
+
+gam_loc <- gam(xwoba_con ~ pitch_type + s(plate_x_arm, plate_z, k = 30),
+               data = fb_bbe, method = "REML")
+summary(gam_loc)
+
+loc_grid <- expand_grid(plate_x_arm = seq(-1.5, 1.5, 0.05),
+                        plate_z = seq(1, 4, 0.05),
+                        pitch_type = factor("SI", levels(fb_bbe$pitch_type)))
+loc_grid$pred <- predict(gam_loc, loc_grid)
+
+p_gam_loc <- ggplot(loc_grid, aes(plate_x_arm, plate_z, fill = pred)) +
+  geom_raster(interpolate = TRUE) +
+  zone_box +
+  geom_point(data = filter(sinkers, pitcher_lab == "Castillo", season == 2026, bbe),
+             aes(plate_x_arm, plate_z), inherit.aes = FALSE, size = 0.8, alpha = 0.6) +
+  scale_fill_gradient2(low = "#2166AC", mid = "white", high = "#B2182B",
+                       midpoint = mean(fb_bbe$xwoba_con), name = "xwOBAcon") +
+  coord_fixed() +
+  labs(title = "Modeled xwOBA on contact by location (sinker)",
+       subtitle = "GAM on Castillo FF/SI contact 2023-26; points = 2026 sinker balls in play",
+       x = "← glove side   |   arm side →  (ft)", y = "Height (ft)")
+p_gam_loc
+ggsave(file.path(fig_dir, "cause1_gam_xwoba_location.png"), p_gam_loc, width = 7, height = 6, dpi = 300)
+
+# ---- C1.6 Launch angle tests (Mann-Whitney U + rank-biserial r) -------------
+la_25 <- sinkers |> filter(pitcher_lab == "Castillo", season == 2025, bbe) |> pull(launch_angle)
+la_26 <- sinkers |> filter(pitcher_lab == "Castillo", season == 2026, bbe) |> pull(launch_angle)
+la_lord26 <- sinkers |> filter(pitcher_lab == "Lord", season == 2026, bbe) |> pull(launch_angle)
+
+wilcox.test(la_26, la_25, exact = FALSE)
+rank_biserial(la_26, la_25)
+wilcox.test(la_26, la_lord26, exact = FALSE)
+rank_biserial(la_26, la_lord26)
+
+# ---- C1.7 Context splits: batter side and count ----------------------------
+split_side <- sinkers |>
+  filter(season >= 2024) |>
+  group_by(pitcher_lab, season, stand) |>
+  pitch_summary() |>
+  select(pitcher_lab, season, stand, n, zone_pct, heart_pct, gb_pct, hh_pct,
+         xwoba, xwoba_con)
+split_side
+
+split_count <- sinkers |>
+  filter(season >= 2025) |>
+  group_by(pitcher_lab, season, count_bucket) |>
+  pitch_summary() |>
+  select(pitcher_lab, season, count_bucket, n, zone_pct, heart_pct, xwoba_con, hh_pct)
+split_count
+
+# =============================================================================
+# CAUSE 2 — The slider broke
+# =============================================================================
+
+sliders <- castillo |> filter(pitch_type == "SL")
+
+# ---- C2.1 Slider shape and results by season --------------------------------
+sl_year <- sliders |> group_by(season) |> pitch_summary()
+sl_year
+
+# ---- C2.2 Slider IVB and whiff% through 2026, by month ---------------------
+sl_month <- sliders |>
+  filter(season >= 2025) |>
+  group_by(season, month) |>
+  summarise(n = n(), ivb = mean(ivb_in, na.rm = TRUE),
+            whiff_pct = sum(whiff) / sum(swing), .groups = "drop") |>
+  filter(n >= 30)
+
+p_sl_month <- sl_month |>
+  pivot_longer(c(ivb, whiff_pct)) |>
+  mutate(name = recode(name, ivb = "Slider IVB (in)", whiff_pct = "Slider whiff rate")) |>
+  ggplot(aes(month, value, colour = factor(season))) +
+  geom_line() + geom_point() +
+  facet_wrap(~ name, scales = "free_y") +
+  labs(title = "Slider shape and bat-missing by month", x = NULL, y = NULL, colour = "Season")
+p_sl_month
+ggsave(file.path(fig_dir, "cause2_slider_month.png"), p_sl_month, width = 10, height = 4, dpi = 300)
+
+# ---- C2.3 Game-level: does a slider with more drop miss more bats? ---------
+# (Within one pitcher, pitch-to-pitch IVB variation is small; per-game averages
+#  are more stable.)
+sl_game <- sliders |>
+  group_by(season, game_pk) |>
+  summarise(ivb = mean(ivb_in, na.rm = TRUE),
+            velo = mean(release_speed, na.rm = TRUE),
+            swings = sum(swing), whiffs = sum(whiff), .groups = "drop") |>
+  filter(swings >= 5) |>
+  mutate(whiff_pct = whiffs / swings)
+
+m_sl_game <- glm(cbind(whiffs, swings - whiffs) ~ ivb + velo,
+                 data = sl_game, family = binomial)
+summary(m_sl_game)
+
+p_sl_game <- ggplot(sl_game, aes(ivb, whiff_pct)) +
+  geom_point(aes(size = swings, colour = factor(season)), alpha = 0.7) +
+  geom_smooth(method = "glm", method.args = list(family = binomial),
+              aes(weight = swings), formula = y ~ x, colour = "black") +
+  scale_y_continuous(labels = percent) +
+  labs(title = "Slider whiff rate vs. slider IVB, by game",
+       x = "Average slider IVB in the game (in)", y = "Whiff rate",
+       colour = "Season", size = "Swings")
+p_sl_game
+ggsave(file.path(fig_dir, "cause2_slider_ivb_whiff_game.png"), p_sl_game, width = 7, height = 5, dpi = 300)
+
+# ---- C2.4 Pitch-level mixed model: slider whiff on swings ------------------
+sl_swings <- sliders |>
+  filter(swing) |>
+  drop_na(ivb_in, hb_arm_in, release_speed, plate_z, plate_x_arm) |>
+  mutate(across(c(ivb_in, hb_arm_in, release_speed, plate_z, plate_x_arm),
+                ~ as.numeric(scale(.x)), .names = "{.col}_z"))
+
+m_sl_whiff <- glmer(whiff ~ ivb_in_z + hb_arm_in_z + release_speed_z +
+                      plate_z_z + plate_x_arm_z + (1 | game_pk),
+                    data = sl_swings, family = binomial)
+summary(m_sl_whiff)
+exp(fixef(m_sl_whiff))   # odds ratio per 1 SD
+
+# ---- C2.5 Fastball/slider separation by game -------------------------------
+sep_game <- castillo |>
+  filter(pitch_type %in% c("FF", "SL")) |>
+  group_by(season, game_pk, pitch_type) |>
+  summarise(velo = mean(release_speed, na.rm = TRUE),
+            ivb = mean(ivb_in, na.rm = TRUE), .groups = "drop") |>
+  pivot_wider(names_from = pitch_type, values_from = c(velo, ivb)) |>
+  mutate(velo_gap = velo_FF - velo_SL, ivb_gap = ivb_FF - ivb_SL) |>
+  inner_join(sl_game |> select(game_pk, swings, whiffs), by = "game_pk")
+
+m_sep <- glm(cbind(whiffs, swings - whiffs) ~ ivb_gap + velo_gap,
+             data = sep_game, family = binomial)
+summary(m_sep)
+
+# ---- C2.6 Did hitters do more damage on the four-seamer? -------------------
+# Hypothesis: without the slider's bite, hitters could key on the fastball.
+ff <- castillo |> filter(pitch_type == "FF")
+ff_year <- ff |> group_by(season) |> pitch_summary()
+ff_year |> select(season, n, whiff_pct, zone_pct, hh_pct, xwoba_con, rv)
+
+ff_bbe <- ff |> filter(bbe)
+m_ff_hh <- glmer(hard_hit ~ factor(season) + plate_z + plate_x_arm + (1 | game_pk),
+                 data = ff_bbe, family = binomial)
+summary(m_ff_hh)
+
+# Two-strike four-seamers specifically
+ff |> filter(strikes == 2) |> group_by(season) |> pitch_summary() |>
+  select(season, n, whiff_pct, hh_pct, xwoba_con)
+
+# =============================================================================
+# CAUSE 3 — In-season release instability and the shoulder
+# =============================================================================
+
+ff26 <- ff |> filter(season == 2026)
+
+# ---- C3.1 Start-by-start release metrics with GAM smooths ------------------
+ff26_game <- ff26 |>
+  group_by(game_date, game_pk, pitch_team, home_game) |>
+  summarise(n = n(),
+            arm_angle = mean(arm_angle, na.rm = TRUE),
+            release_height = mean(release_pos_z, na.rm = TRUE),
+            velo = mean(release_speed, na.rm = TRUE),
+            .groups = "drop") |>
+  filter(n >= 8)
+
+p_release_2026 <- ff26_game |>
+  pivot_longer(c(arm_angle, release_height, velo)) |>
+  mutate(name = recode(name, arm_angle = "Arm angle (°)",
+                       release_height = "Release height (ft)",
+                       velo = "Four-seam velocity (mph)")) |>
+  ggplot(aes(game_date, value)) +
+  geom_vline(xintercept = trade_date, linetype = "dashed", colour = "grey40") +
+  geom_vline(xintercept = il_date, linetype = "dotted", colour = "red") +
+  geom_point(aes(shape = home_game), alpha = 0.7) +
+  geom_smooth(method = "gam", formula = y ~ s(x, k = 6), colour = "#D22D49") +
+  facet_wrap(~ name, ncol = 1, scales = "free_y") +
+  scale_shape_manual(values = c(`TRUE` = 16, `FALSE` = 1),
+                     labels = c(`TRUE` = "Home", `FALSE` = "Road")) +
+  labs(title = "Castillo's four-seamer release, start by start (2026)",
+       subtitle = "Dashed = trade to CWS (Aug. 1); dotted = IL placement (Sept. 24)",
+       x = NULL, y = NULL, shape = NULL)
+p_release_2026
+ggsave(file.path(fig_dir, "cause3_release_2026.png"), p_release_2026, width = 9, height = 8, dpi = 300)
+
+# ---- C3.2 Welch t-tests: early vs. late 2026, ROAD GAMES ONLY ---------------
+# Road-only removes the home-park camera change that came with the trade.
+ff26_period <- ff26 |>
+  filter(!home_game) |>
+  mutate(period = case_when(game_date <  as.Date("2026-07-01") ~ "Mar-Jun",
+                            game_date >= as.Date("2026-08-01") ~ "Aug-Sep",
+                            TRUE ~ NA_character_)) |>
+  filter(!is.na(period))
+
+count(ff26_period, period)
+for (v in c("release_pos_z", "arm_angle", "release_speed")) {
+  f <- as.formula(paste(v, "~ period"))
+  cat("\n====", v, "====\n")
+  print(t.test(f, data = ff26_period))        # Welch by default
+  print(cohens_d(f, data = ff26_period))
+}
+
+# Game-level version (one row per road start) as a robustness check
+ff26_game |>
+  filter(!home_game) |>
+  mutate(period = if_else(game_date >= as.Date("2026-08-01"), "Aug-Sep", "Before Aug")) |>
+  t.test(velo ~ period, data = _)
+
+# ---- C3.3 Release-point clusters by season ---------------------------------
+p_rel <- castillo |>
+  filter(pitch_type %in% c("FF", "SI", "SL", "CH")) |>
+  ggplot(aes(rel_side_ft, release_pos_z, colour = factor(season))) +
+  stat_ellipse(level = 0.68, linewidth = 0.8) +
+  facet_wrap(~ pitch_type, nrow = 1) +
+  scale_colour_viridis_d(end = 0.9) +
+  labs(title = "Release-point clusters by season (68% ellipses)",
+       x = "Release side, arm side (ft)", y = "Release height (ft)", colour = "Season")
+p_rel
+ggsave(file.path(fig_dir, "cause3_release_clusters.png"), p_rel, width = 12, height = 4, dpi = 300)
+
+# ---- C3.4 Same-game sinker vs four-seam release gap (possible tell) --------
+rel_gap <- castillo |>
+  filter(pitch_type %in% c("FF", "SI")) |>
+  group_by(season, game_pk, pitch_type) |>
+  summarise(x = mean(rel_side_ft, na.rm = TRUE), z = mean(release_pos_z, na.rm = TRUE),
+            arm = mean(arm_angle, na.rm = TRUE), n = n(), .groups = "drop") |>
+  filter(n >= 5) |>
+  pivot_wider(names_from = pitch_type, values_from = c(x, z, arm, n)) |>
+  drop_na() |>
+  mutate(gap_x_in = (x_SI - x_FF) * 12, gap_z_in = (z_SI - z_FF) * 12,
+         gap_arm = arm_SI - arm_FF)
+
+rel_gap |> group_by(season) |>
+  summarise(across(c(gap_x_in, gap_z_in, gap_arm), list(mean = mean, sd = sd)), games = n())
+
+oneway.test(gap_x_in ~ factor(season), data = rel_gap)   # Welch ANOVA
+
+p_gap <- ggplot(rel_gap, aes(factor(season), gap_x_in)) +
+  geom_boxplot(outlier.shape = NA, fill = "grey90") +
+  geom_jitter(width = 0.15, alpha = 0.5) +
+  geom_hline(yintercept = 0, colour = "grey50") +
+  labs(title = "Sinker vs. four-seam horizontal release gap, per start",
+       x = NULL, y = "Sinker minus four-seam release side (in)")
+ggsave(file.path(fig_dir, "cause3_release_gap.png"), p_gap, width = 6, height = 4.5, dpi = 300)
+
+# =============================================================================
+# EXECUTION & COMMAND — 2023 vs 2026 location maps, plus mistake-penalty models
+# All location plots are from the CATCHER'S VIEW. For a right-hander like
+# Castillo, his arm side is the catcher's LEFT (negative plate_x).
+# =============================================================================
+
+cmd_pitches <- c("FF", "SI", "SL", "CH")
+cmd_years   <- c(2023, 2026)
+
+cmd <- castillo |>
+  filter(pitch_type %in% cmd_pitches, season %in% cmd_years,
+         !is.na(plate_x), !is.na(plate_z)) |>
+  mutate(
+    pitch_type = factor(pitch_type, cmd_pitches,
+                        labels = c("Four-seam", "Sinker", "Slider", "Changeup")),
+    season = factor(season),
+    # Savant-style attack zones: heart / shadow / chase / waste
+    attack_zone = case_when(
+      heart  ~ "Heart",
+      shadow ~ "Shadow",
+      abs(plate_x) <= 1.658 & abs(z_norm - 0.5) <= 1.0 ~ "Chase",
+      TRUE ~ "Waste"),
+    attack_zone = factor(attack_zone, c("Heart", "Shadow", "Chase", "Waste")),
+    # Height scaled to a standard zone (1.5-3.5 ft) so batters of different
+    # heights line up on the same grid
+    plate_z_std = 1.5 + z_norm * 2
+  )
+
+zone_rect <- annotate("rect", xmin = -0.83, xmax = 0.83, ymin = 1.5, ymax = 3.5,
+                      fill = NA, colour = "black", linewidth = 0.6)
+heart_rect <- annotate("rect", xmin = -0.558, xmax = 0.558, ymin = 1.83, ymax = 3.17,
+                       fill = NA, colour = "black", linetype = "dashed", linewidth = 0.4)
+
+# ---- 1. Smoothed location heat maps (red = most pitches, blue = fewest) -----
+p_heat <- ggplot(cmd, aes(plate_x, plate_z_std)) +
+  stat_density_2d(aes(fill = after_stat(ndensity)), geom = "raster",
+                  contour = FALSE, n = 120) +
+  scale_fill_gradientn(colours = c("#2166AC", "#67A9CF", "#F7F7F7", "#EF8A62", "#B2182B"),
+                       name = "Relative\ndensity") +
+  zone_rect + heart_rect +
+  coord_fixed(xlim = c(-2, 2), ylim = c(0.5, 4.5), expand = FALSE) +
+  facet_grid(season ~ pitch_type) +
+  labs(title = "Where Castillo's pitches went: 2023 vs. 2026",
+       subtitle = "Catcher's view; solid box = strike zone, dashed box = heart of the plate",
+       x = "Horizontal location (ft) — Castillo's arm side is to the left", y = "Height (standardized zone)") +
+  theme(panel.grid = element_blank())
+p_heat
+ggsave(file.path(fig_dir, "command_heatmaps_2023_2026.png"), p_heat, width = 13, height = 7, dpi = 300)
+
+# ---- 2. Savant-style zone grid (zones 1-9 + out-of-zone 11-14) --------------
+# Geometry for drawing the 13 zones (catcher's view)
+x_edges <- seq(-0.83, 0.83, length.out = 4)
+z_edges <- seq(3.5, 1.5, length.out = 4)           # top to bottom
+inner_zones <- expand_grid(row = 0:2, col = 0:2) |>
+  mutate(zone = row * 3 + col + 1,
+         xmin = x_edges[col + 1], xmax = x_edges[col + 2],
+         zmax = z_edges[row + 1], zmin = z_edges[row + 2]) |>
+  rowwise() |>
+  mutate(poly = list(tibble(x = c(xmin, xmax, xmax, xmin),
+                            z = c(zmin, zmin, zmax, zmax)))) |>
+  ungroup() |>
+  select(zone, poly)
+
+L <- 1.5; Ztop <- 4.5; Zbot <- 0.5; xz <- 0.83; zt <- 3.5; zb <- 1.5; zm <- 2.5
+outer_zones <- tibble(
+  zone = c(11, 12, 13, 14),
+  poly = list(
+    tibble(x = c(-L, 0, 0, -xz, -xz, -L), z = c(Ztop, Ztop, zt, zt, zm, zm)),   # 11 upper-left
+    tibble(x = c(0, L, L, xz, xz, 0),     z = c(Ztop, Ztop, zm, zm, zt, zt)),   # 12 upper-right
+    tibble(x = c(-L, -xz, -xz, 0, 0, -L), z = c(zm, zm, zb, zb, Zbot, Zbot)),   # 13 lower-left
+    tibble(x = c(xz, L, L, 0, 0, xz),     z = c(zm, zm, Zbot, Zbot, zb, zb))    # 14 lower-right
+  ))
+zone_polys <- bind_rows(inner_zones, outer_zones) |> unnest(poly)
+zone_centers <- zone_polys |>
+  group_by(zone) |>
+  summarise(cx = mean(x), cz = mean(z)) |>
+  mutate(cx = case_when(zone %in% c(11, 13) ~ -1.15, zone %in% c(12, 14) ~ 1.15, TRUE ~ cx),
+         cz = case_when(zone %in% c(11, 12) ~ 4.0, zone %in% c(13, 14) ~ 1.0, TRUE ~ cz))
+
+# Share of each pitch type's pitches landing in each zone, plus damage on contact
+zone_stats <- cmd |>
+  filter(!is.na(zone)) |>
+  group_by(pitch_type, season, zone) |>
+  summarise(n = n(), bbe = sum(bbe),
+            xwoba_con = mean(xwoba_con, na.rm = TRUE), .groups = "drop") |>
+  # Fill in zones a pitch never reached in a season, so they show as 0%
+  complete(pitch_type, season, zone = c(1:9, 11:14),
+           fill = list(n = 0, bbe = 0, xwoba_con = NA_real_)) |>
+  group_by(pitch_type, season) |>
+  mutate(share = n / sum(n)) |>
+  ungroup()
+
+zone_plot_df <- zone_polys |>
+  inner_join(zone_stats, by = "zone", relationship = "many-to-many")
+zone_label_df <- zone_centers |> inner_join(zone_stats, by = "zone")
+
+# 2a. Frequency grid: red = lots of pitches, blue = few
+p_zone_freq <- ggplot(zone_plot_df, aes(x, z, group = zone)) +
+  geom_polygon(aes(fill = share), colour = "white", linewidth = 0.8) +
+  geom_text(data = zone_label_df, aes(cx, cz, label = percent(share, 1)),
+            inherit.aes = FALSE, size = 3) +
+  scale_fill_gradient2(low = "#2166AC", mid = "#F7F7F7", high = "#B2182B",
+                       midpoint = 1 / 13, labels = percent, name = "Share of\npitches") +
+  coord_fixed() +
+  facet_grid(season ~ pitch_type) +
+  labs(title = "Zone frequency by pitch: 2023 vs. 2026",
+       subtitle = "Zones 1-9 inside the strike zone, 11-14 outside (catcher's view). Zone 5 = middle-middle.",
+       x = NULL, y = NULL) +
+  theme_void(base_size = 12) +
+  theme(strip.text = element_text(face = "bold"), plot.title = element_text(face = "bold"))
+p_zone_freq
+ggsave(file.path(fig_dir, "command_zone_frequency.png"), p_zone_freq, width = 13, height = 7, dpi = 300)
+
+# 2b. Change grid: 2026 share minus 2023 share (percentage points)
+zone_diff <- zone_stats |>
+  select(pitch_type, season, zone, share) |>
+  pivot_wider(names_from = season, values_from = share, values_fill = 0,
+              names_prefix = "y") |>
+  mutate(diff_pp = (y2026 - y2023) * 100)
+
+p_zone_diff <- zone_polys |>
+  inner_join(zone_diff, by = "zone", relationship = "many-to-many") |>
+  ggplot(aes(x, z, group = zone)) +
+  geom_polygon(aes(fill = diff_pp), colour = "white", linewidth = 0.8) +
+  geom_text(data = zone_centers |> inner_join(zone_diff, by = "zone"),
+            aes(cx, cz, label = sprintf("%+.1f", diff_pp)), inherit.aes = FALSE, size = 3) +
+  scale_fill_gradient2(low = "#2166AC", mid = "#F7F7F7", high = "#B2182B", midpoint = 0,
+                       name = "2026 minus 2023\n(pct. points)") +
+  coord_fixed() +
+  facet_wrap(~ pitch_type, nrow = 1) +
+  labs(title = "Where each pitch went MORE (red) or LESS (blue) often in 2026 than in 2023") +
+  theme_void(base_size = 12) +
+  theme(strip.text = element_text(face = "bold"), plot.title = element_text(face = "bold"))
+p_zone_diff
+ggsave(file.path(fig_dir, "command_zone_change.png"), p_zone_diff, width = 13, height = 4, dpi = 300)
+
+# 2c. Damage grid: xwOBA on contact by zone (only zones with >= 5 balls in play)
+p_zone_dmg <- zone_plot_df |>
+  mutate(xwoba_con = if_else(bbe >= 5, xwoba_con, NA_real_)) |>
+  ggplot(aes(x, z, group = zone)) +
+  geom_polygon(aes(fill = xwoba_con), colour = "white", linewidth = 0.8) +
+  geom_text(data = zone_label_df |> filter(bbe >= 5),
+            aes(cx, cz, label = sprintf("%.3f", xwoba_con)), inherit.aes = FALSE, size = 2.8) +
+  scale_fill_gradient2(low = "#2166AC", mid = "#F7F7F7", high = "#B2182B",
+                       midpoint = 0.370, na.value = "grey85", name = "xwOBA on\ncontact") +
+  coord_fixed() +
+  facet_grid(season ~ pitch_type) +
+  labs(title = "Damage on contact by zone: 2023 vs. 2026",
+       subtitle = "Grey = fewer than 5 balls in play; small samples, read as direction only") +
+  theme_void(base_size = 12) +
+  theme(strip.text = element_text(face = "bold"), plot.title = element_text(face = "bold"))
+p_zone_dmg
+ggsave(file.path(fig_dir, "command_zone_damage.png"), p_zone_dmg, width = 13, height = 7, dpi = 300)
+
+# ---- 3. Attack-zone summary: heart / shadow / chase / waste -----------------
+attack_share <- cmd |>
+  count(pitch_type, season, attack_zone) |>
+  group_by(pitch_type, season) |>
+  mutate(share = n / sum(n)) |>
+  ungroup()
+
+p_attack <- ggplot(attack_share, aes(season, share, fill = attack_zone)) +
+  geom_col(width = 0.7) +
+  geom_text(aes(label = percent(share, 1)), position = position_stack(vjust = 0.5), size = 3) +
+  facet_wrap(~ pitch_type, nrow = 1) +
+  scale_fill_manual(values = c(Heart = "#B2182B", Shadow = "#F4A582",
+                               Chase = "#92C5DE", Waste = "#4393C3")) +
+  scale_y_continuous(labels = percent) +
+  labs(title = "Attack-zone mix by pitch: 2023 vs. 2026",
+       subtitle = "Heart = middle of the zone; Shadow = edges; Chase/Waste = out of the zone",
+       x = NULL, y = "Share of pitches", fill = NULL)
+p_attack
+ggsave(file.path(fig_dir, "command_attack_zones.png"), p_attack, width = 11, height = 5, dpi = 300)
+
+# Test: did each pitch's attack-zone mix change? (chi-square + Cramér's V)
+attack_tests <- cmd |>
+  group_by(pitch_type) |>
+  group_map(~ {
+    tab <- table(.x$season, .x$attack_zone)
+    ct  <- suppressWarnings(chisq.test(tab))
+    tibble(pitch_type = .y$pitch_type, chisq = unname(ct$statistic),
+           p_value = ct$p.value, cramers_v = cramers_v(tab)$Cramers_v_adjusted)
+  }) |>
+  bind_rows()
+attack_tests
+
+# Heart% 2023 vs 2026 for each pitch, with Cohen's h
+heart_tests <- cmd |>
+  group_by(pitch_type) |>
+  group_map(~ {
+    a <- filter(.x, season == "2023"); b <- filter(.x, season == "2026")
+    x <- c(sum(a$heart, na.rm = TRUE), sum(b$heart, na.rm = TRUE))
+    n <- c(sum(!is.na(a$heart)), sum(!is.na(b$heart)))
+    pt <- prop.test(x, n)
+    tibble(pitch_type = .y$pitch_type, heart_2023 = x[1] / n[1], heart_2026 = x[2] / n[2],
+           cohens_h = cohens_h_manual(x[2] / n[2], x[1] / n[1]), p_value = pt$p.value)
+  }) |>
+  bind_rows()
+heart_tests
+
+# ---- 4. Location scatter (spread) by pitch ------------------------------------
+# Wider ellipses = less consistent location. 68% ellipse ≈ 1 SD.
+p_spread <- ggplot(cmd, aes(plate_x, plate_z_std, colour = season)) +
+  stat_ellipse(level = 0.68, linewidth = 0.9) +
+  zone_rect +
+  coord_fixed(xlim = c(-2, 2), ylim = c(0.5, 4.5)) +
+  facet_wrap(~ pitch_type, nrow = 1) +
+  scale_colour_manual(values = c("2023" = "#2166AC", "2026" = "#B2182B")) +
+  labs(title = "Location consistency: 68% location ellipses",
+       x = "Horizontal location (ft, catcher's view)", y = "Height (standardized zone)",
+       colour = "Season")
+p_spread
+ggsave(file.path(fig_dir, "command_spread_ellipses.png"), p_spread, width = 12, height = 4, dpi = 300)
+
+cmd |>
+  group_by(pitch_type, season) |>
+  summarise(sd_x_in = sd(plate_x) * 12, sd_z_in = sd(plate_z_std) * 12, .groups = "drop")
+
+# -----------------------------------------------------------------------------
+# MISTAKE-PENALTY MODELS: did the same locations get punished harder in 2026?
+# Framing: Castillo didn't miss over the middle more often in 2026; his
+# misses stopped getting away with it.
+# -----------------------------------------------------------------------------
+
+mist <- castillo |>
+  filter(pitch_type %in% c("FF", "SI", "SL", "CH"), season %in% c(2023, 2026),
+         bbe, !is.na(xwoba_con)) |>
+  mutate(season = factor(season),
+         pitch_type = factor(pitch_type, c("FF", "SI", "SL", "CH")),
+         loc_class = factor(if_else(heart, "Heart", "Non-heart"),
+                            c("Non-heart", "Heart")))
+
+# ---- M1. Mixed model: xwOBA on contact ~ season x heart -----------------------
+# The season:heart interaction asks whether a middle-of-the-zone pitch cost
+# more in 2026 than in 2023, beyond any overall change.
+m_mistake <- lmer(xwoba_con ~ season * loc_class + pitch_type + (1 | game_pk),
+                  data = mist)
+summary(m_mistake)
+confint(m_mistake, parm = "beta_", method = "Wald")
+
+# Model-based means for each season x location cell (averaged over pitch types)
+mist_grid <- expand_grid(season = factor(c(2023, 2026)),
+                         loc_class = factor(c("Non-heart", "Heart"), c("Non-heart", "Heart")),
+                         pitch_type = factor(c("FF", "SI", "SL", "CH"), c("FF", "SI", "SL", "CH")))
+mist_grid$pred <- predict(m_mistake, newdata = mist_grid, re.form = NA)
+mist_means <- mist_grid |>
+  group_by(season, loc_class) |>
+  summarise(pred_xwoba_con = mean(pred), .groups = "drop")
+mist_means
+
+# Raw means with bootstrap 95% CIs (resampling games, not pitches)
+boot_ci <- function(df, B = 2000, seed = 2027) {
+  set.seed(seed)
+  games <- unique(df$game_pk)
+  stats <- replicate(B, {
+    g <- sample(games, replace = TRUE)
+    mean(df$xwoba_con[df$game_pk %in% g])   # approximate cluster bootstrap
+  })
+  tibble(mean = mean(df$xwoba_con), lo = quantile(stats, 0.025), hi = quantile(stats, 0.975),
+         bbe = nrow(df))
+}
+
+mist_raw <- mist |>
+  group_by(pitch_type, season, loc_class) |>
+  group_modify(~ boot_ci(.x)) |>
+  ungroup()
+mist_raw
+
+# Pitch-by-pitch interaction: is the heart-of-plate penalty bigger in 2026
+# for each pitch on its own? (Small samples: 25-100 BBE per cell.)
+mist_by_pitch <- mist |>
+  group_by(pitch_type) |>
+  group_map(~ {
+    fit <- lm(xwoba_con ~ season * loc_class, data = .x)
+    term <- "season2026:loc_classHeart"
+    ci <- confint(fit)[term, ]
+    tibble(pitch_type = .y$pitch_type,
+           interaction = unname(coef(fit)[term]),
+           lo = ci[1], hi = ci[2],
+           p_value = summary(fit)$coefficients[term, 4])
+  }) |>
+  bind_rows()
+mist_by_pitch
+
+p_mistake <- ggplot(mist_raw, aes(loc_class, mean, colour = season, group = season)) +
+  geom_pointrange(aes(ymin = lo, ymax = hi), position = position_dodge(width = 0.4)) +
+  geom_line(position = position_dodge(width = 0.4)) +
+  facet_wrap(~ pitch_type, nrow = 1) +
+  scale_colour_manual(values = c("2023" = "#2166AC", "2026" = "#B2182B")) +
+  labs(title = "Damage on contact: heart-of-the-plate pitches vs. everything else",
+       subtitle = "Points = mean xwOBA on contact; bars = 95% bootstrap CI (resampling starts)",
+       x = NULL, y = "xwOBA on contact", colour = "Season")
+p_mistake
+ggsave(file.path(fig_dir, "mistake_penalty_by_pitch.png"), p_mistake, width = 11, height = 4.5, dpi = 300)
+
+# ---- M2. Hard-hit probability on heart pitches, 2023 vs 2026 -------------------
+m_hh_heart <- glmer(hard_hit ~ season * loc_class + pitch_type + (1 | game_pk),
+                    data = mist, family = binomial)
+summary(m_hh_heart)
+exp(fixef(m_hh_heart))   # odds ratios
+
+# ---- M3. Location GAM with a separate damage surface for each season ----------
+# Fastballs only (FF + SI) to have enough contact for a 2-D surface per season.
+fb_mist <- mist |>
+  filter(pitch_type %in% c("FF", "SI")) |>
+  mutate(pitch_type = droplevels(pitch_type))
+
+gam_season_loc <- gam(xwoba_con ~ season + pitch_type +
+                        s(plate_x_arm, plate_z, by = season, k = 25),
+                      data = fb_mist, method = "REML")
+summary(gam_season_loc)
+
+# Same model without the season-specific surface, to test whether it adds anything
+gam_shared_loc <- gam(xwoba_con ~ season + pitch_type + s(plate_x_arm, plate_z, k = 25),
+                      data = fb_mist, method = "REML")
+anova(gam_shared_loc, gam_season_loc, test = "F")
+AIC(gam_shared_loc, gam_season_loc)
+
+surf_grid <- expand_grid(plate_x_arm = seq(-1.2, 1.2, 0.05),
+                         plate_z = seq(1.2, 3.8, 0.05),
+                         season = factor(c(2023, 2026)),
+                         pitch_type = factor("FF", levels(fb_mist$pitch_type)))
+surf_grid$pred <- predict(gam_season_loc, surf_grid)
+
+surf_diff <- surf_grid |>
+  select(-pitch_type) |>
+  pivot_wider(names_from = season, values_from = pred, names_prefix = "y") |>
+  mutate(diff = y2026 - y2023)
+
+p_surf <- ggplot(surf_grid, aes(plate_x_arm, plate_z, fill = pred)) +
+  geom_raster(interpolate = TRUE) +
+  annotate("rect", xmin = -0.83, xmax = 0.83, ymin = 1.5, ymax = 3.5, fill = NA, colour = "black") +
+  scale_fill_gradient2(low = "#2166AC", mid = "#F7F7F7", high = "#B2182B",
+                       midpoint = mean(fb_mist$xwoba_con), name = "xwOBAcon") +
+  coord_fixed() +
+  facet_wrap(~ season) +
+  labs(title = "Modeled damage on contact by location: Castillo fastballs",
+       x = "← glove side   |   arm side →  (ft)", y = "Height (ft)")
+p_surf
+ggsave(file.path(fig_dir, "mistake_gam_surface_by_season.png"), p_surf, width = 10, height = 5.5, dpi = 300)
+
+p_surf_diff <- ggplot(surf_diff, aes(plate_x_arm, plate_z, fill = diff)) +
+  geom_raster(interpolate = TRUE) +
+  annotate("rect", xmin = -0.83, xmax = 0.83, ymin = 1.5, ymax = 3.5, fill = NA, colour = "black") +
+  scale_fill_gradient2(low = "#2166AC", mid = "#F7F7F7", high = "#B2182B", midpoint = 0,
+                       name = "2026 minus\n2023") +
+  coord_fixed() +
+  labs(title = "Where the same location cost more in 2026 (red) or less (blue)",
+       subtitle = "Difference between the two seasons' modeled xwOBA on contact (fastballs)",
+       x = "← glove side   |   arm side →  (ft)", y = "Height (ft)")
+p_surf_diff
+ggsave(file.path(fig_dir, "mistake_gam_surface_diff.png"), p_surf_diff, width = 6.5, height = 5.5, dpi = 300)
+
+# =============================================================================
+# SAMPLE-TRAINED "STUFF+" MODEL (Castillo + Lord pitches only)
+# -----------------------------------------------------------------------------
+# What it is: a whiff-probability model using only pitch characteristics
+#   (velocity, movement, release, spin, arm angle, and gaps to the pitcher's
+#   four-seamer). Location and count are deliberately excluded, as in Stuff+.
+# What it is NOT: FanGraphs Stuff+. That model is trained on every MLB pitch.
+#   With two pitchers, this model mostly learns Castillo's and Lord's own
+#   pitch-to-pitch variation, so treat its scale as relative, and compare its
+#   ranking against FanGraphs Stuff+ (C5.4) before leaning on it.
+# =============================================================================
+
+# ---- C5.1 Fastball reference per pitcher-game ------------------------------
+ff_ref <- both |>
+  filter(pitch_type == "FF") |>
+  group_by(pitcher_lab, game_pk) |>
+  summarise(ff_velo = mean(release_speed, na.rm = TRUE),
+            ff_ivb  = mean(ivb_in, na.rm = TRUE),
+            ff_hb   = mean(hb_arm_in, na.rm = TRUE), .groups = "drop")
+
+stuff_df <- both |>
+  filter(!is.na(pitch_group)) |>
+  left_join(ff_ref, by = c("pitcher_lab", "game_pk")) |>
+  mutate(velo_diff = ff_velo - release_speed,
+         ivb_diff  = ff_ivb - ivb_in,
+         hb_diff   = ff_hb - hb_arm_in,
+         pitch_type = factor(pitch_type)) |>
+  drop_na(release_speed, ivb_in, hb_arm_in, release_extension, release_pos_z,
+          release_spin_rate, arm_angle) |>
+  # Keep pitch types with enough volume (drops one-off cutters, etc.)
+  add_count(pitch_type, name = "type_n") |>
+  filter(type_n >= 200) |>
+  mutate(pitch_type = droplevels(pitch_type),
+         spin_k = release_spin_rate / 1000)   # rescale so the GAM converges
+
+fb_df  <- stuff_df |> filter(pitch_group == "Fastball") |> mutate(pitch_type = droplevels(pitch_type))
+sec_df <- stuff_df |> filter(pitch_group != "Fastball") |> drop_na(velo_diff, ivb_diff, hb_diff) |>
+  mutate(pitch_type = droplevels(pitch_type))
+
+f_fb  <- whiff ~ pitch_type + s(release_speed, k = 5) + s(ivb_in, k = 5) +
+  s(hb_arm_in, k = 5) + s(release_extension, k = 5) + s(release_pos_z, k = 5) +
+  s(spin_k, k = 5) + s(arm_angle, k = 5)
+f_sec <- whiff ~ pitch_type + s(release_speed, k = 5) + s(ivb_in, k = 5) +
+  s(hb_arm_in, k = 5) + s(spin_k, k = 5) + s(arm_angle, k = 5) +
+  s(velo_diff, k = 5) + s(ivb_diff, k = 5) + s(hb_diff, k = 5)
+
+# ---- C5.2 Cross-validated AUC (folds grouped by game) ------------------------
+auc <- function(y, p) {                    # Mann-Whitney form of AUC
+  r <- rank(p); n1 <- sum(y); n0 <- sum(!y)
+  (sum(r[y]) - n1 * (n1 + 1) / 2) / (n1 * n0)
+}
+
+cv_auc <- function(df, form, k = 5, seed = 2027) {
+  set.seed(seed)
+  games <- unique(df$game_pk)
+  fold_of_game <- sample(rep(1:k, length.out = length(games)))
+  df$fold <- fold_of_game[match(df$game_pk, games)]
+  sw <- df |> filter(swing)
+  map_dbl(1:k, function(i) {
+    fit <- gam(form, data = filter(sw, fold != i), family = binomial, method = "REML")
+    test <- filter(sw, fold == i)
+    auc(test$whiff, predict(fit, test, type = "response"))
+  })
+}
+
+cv_fb  <- cv_auc(fb_df, f_fb)
+cv_sec <- cv_auc(sec_df, f_sec)
+tibble(model = c("Fastballs", "Secondaries"),
+       mean_auc = c(mean(cv_fb), mean(cv_sec)),
+       sd_auc = c(sd(cv_fb), sd(cv_sec)))
+# AUC near 0.5 = the features barely separate whiffs from contact in this sample.
+
+# ---- C5.3 Fit on all swings, score every pitch, scale to 100 ---------------
+fit_fb  <- gam(f_fb,  data = filter(fb_df, swing),  family = binomial, method = "REML")
+fit_sec <- gam(f_sec, data = filter(sec_df, swing), family = binomial, method = "REML")
+summary(fit_fb); summary(fit_sec)
+
+scored <- bind_rows(
+  fb_df  |> mutate(p_whiff = predict(fit_fb,  fb_df,  type = "response")),
+  sec_df |> mutate(p_whiff = predict(fit_sec, sec_df, type = "response"))
+) |>
+  # 100 = sample average for that pitch type (otherwise sinkers, which are not
+  # whiff pitches, would always score far below four-seamers)
+  group_by(pitch_type) |>
+  mutate(stuff_plus_sample = 100 * p_whiff / mean(p_whiff)) |>
+  ungroup()
+
+stuff_tbl <- scored |>
+  group_by(pitcher_lab, season, pitch_type) |>
+  summarise(n = n(), stuff_plus_sample = mean(stuff_plus_sample),
+            actual_whiff = sum(whiff) / sum(swing), .groups = "drop") |>
+  filter(n >= 50)
+stuff_tbl
+
+p_stuff <- stuff_tbl |>
+  filter(pitch_type %in% c("FF", "SI", "SL", "CH")) |>
+  ggplot(aes(season, stuff_plus_sample, colour = pitch_type, linetype = pitcher_lab)) +
+  geom_hline(yintercept = 100, colour = "grey60") +
+  geom_line() + geom_point(size = 2) +
+  scale_colour_manual(values = pitch_cols) +
+  labs(title = "Sample-trained Stuff+ by pitch and season",
+       subtitle = "Whiff-probability model on Castillo + Lord pitches; 100 = sample average",
+       x = NULL, y = "Stuff+ (sample)", colour = "Pitch", linetype = NULL)
+p_stuff
+ggsave(file.path(fig_dir, "stuff_model_by_season.png"), p_stuff, width = 8, height = 5, dpi = 300)
+
+# ---- C5.4 Validate against FanGraphs Stuff+ --------------------------------
+stuff_check <- stuff_tbl |>
+  filter(pitcher_lab == "Castillo") |>
+  inner_join(fg_pitch_stuff, by = c("season", "pitch_type"))
+cor.test(stuff_check$stuff_plus_sample, stuff_check$fg_stuff_plus, method = "spearman", exact = FALSE)
+
+p_stuff_check <- ggplot(stuff_check, aes(fg_stuff_plus, stuff_plus_sample,
+                                         colour = pitch_type, label = season)) +
+  geom_point(size = 3) +
+  geom_text(nudge_y = 3, size = 3, show.legend = FALSE) +
+  scale_colour_manual(values = pitch_cols) +
+  labs(title = "Sample model vs. FanGraphs Stuff+ (Castillo, 2023-26)",
+       x = "FanGraphs Stuff+", y = "Sample-trained Stuff+", colour = "Pitch")
+ggsave(file.path(fig_dir, "stuff_model_vs_fangraphs.png"), p_stuff_check, width = 6.5, height = 5, dpi = 300)
+
+
+
+
+message("Done. Figures, tables, results and models are in ./", OUT_DIR)
+
+# =============================================================================
+# End of script
+# =============================================================================
+```
+
+```{r}
+library(tidyverse)
+library(gt)
+library(mgcv)
+library(lme4)
+library(effectsize)
+library(scales)
+library(ggridges)
+
+# ---- 0. Settings -------------------------------------------------------------
+data_dir <- "data"          # folder holding the six CSVs — edit as needed
+fig_dir  <- "figures"
+tab_dir  <- "tables"
+dir.create(fig_dir, showWarnings = FALSE)
+dir.create(tab_dir, showWarnings = FALSE)
+
+trade_date <- as.Date("2026-08-01")   # SEA -> CWS
+il_date    <- as.Date("2026-09-24")   # right shoulder impingement IL
+
+theme_set(theme_minimal(base_size = 12))
+# Save every figure on a white background
+ggsave <- function(..., bg = "white") ggplot2::ggsave(..., bg = bg)
+pitch_cols <- c(FF = "#D22D49", SI = "#FE9D00", SL = "#EEE716",
+                CH = "#1DBE3A", ST = "#DDB33A", FC = "#933F2C")
+
+# ---- 0.1 Load ----------------------------------------------------------------
+read_savant <- function(file) {
+  read_csv(file.path(data_dir, file), show_col_types = FALSE,
+           guess_max = 50000, na = c("", "NA", "null")) |>
+    mutate(across(c(release_speed, release_pos_x, release_pos_z, pfx_x, pfx_z,
+                    plate_x, plate_z, vx0, vy0, vz0, ax, ay, az, sz_top, sz_bot,
+                    launch_speed, launch_angle, release_spin_rate,
+                    release_extension, estimated_woba_using_speedangle,
+                    estimated_slg_using_speedangle, woba_value, woba_denom,
+                    delta_run_exp, arm_angle, spin_axis, bat_speed,
+                    attack_angle, hc_x, hc_y),
+                  as.numeric),
+           game_date = as.Date(game_date))
+}
+
+data_dir <- "/Users/matthewkeene11/Desktop/Career:Work/Castillo Project"
+castillo_all <- read_savant("castillo_2023_2026.csv")
+castillo_yrs <- map_dfr(c("castillo_2023.csv", "castillo_2024.csv",
+                          "castillo_2025.csv", "castillo_2026.csv"), read_savant)
+lord_raw     <- read_savant("lord_2025_2026.csv")
+
+# Sanity check: combined file should equal the four yearly files
+key <- c("game_pk", "at_bat_number", "pitch_number")
+stopifnot(nrow(castillo_all) == nrow(castillo_yrs),
+          nrow(anti_join(castillo_all, castillo_yrs, by = key)) == 0)
+count(castillo_all, game_year)   # expect 3209 / 2867 / 2988 / 2372
+count(lord_raw, game_year)       # expect 2129 / 1476
+
+# ---- 0.2 Feature engineering -------------------------------------------------
+swing_desc <- c("swinging_strike", "swinging_strike_blocked", "foul", "foul_tip",
+                "hit_into_play", "foul_bunt", "missed_bunt", "bunt_foul_tip")
+whiff_desc <- c("swinging_strike", "swinging_strike_blocked", "foul_tip",
+                "missed_bunt")
+
+prep <- function(df, label) {
+  df |>
+    mutate(
+      pitcher_lab = label,
+      season      = game_year,
+      sgn         = if_else(p_throws == "R", -1, 1),   # flips to arm-side positive
+      ivb_in      = pfx_z * 12,
+      hb_arm_in   = pfx_x * 12 * sgn,
+      plate_x_arm = plate_x * sgn,                      # + = pitcher's arm side
+      rel_side_ft = release_pos_x * sgn,
+      # Vertical approach angle at the front of the plate (y = 17/12 ft)
+      vy_f  = -sqrt(vy0^2 - 2 * ay * (50 - 17/12)),
+      t_f   = (vy_f - vy0) / ay,
+      vz_f  = vz0 + az * t_f,
+      vaa   = -atan(vz_f / vy_f) * 180 / pi,
+      # Location relative to each batter's zone (0 = bottom, 1 = top)
+      z_norm  = (plate_z - sz_bot) / (sz_top - sz_bot),
+      in_zone = zone %in% 1:9,
+      # Savant-style attack zones (approximate)
+      heart   = abs(plate_x) <= 0.558 & abs(z_norm - 0.5) <= 0.335,
+      shadow  = !heart & abs(plate_x) <= 1.108 & abs(z_norm - 0.5) <= 0.665,
+      horiz_bin = case_when(plate_x_arm >  0.28 ~ "Arm side",
+                            plate_x_arm < -0.28 ~ "Glove side",
+                            TRUE                ~ "Middle"),
+      horiz_bin = factor(horiz_bin, c("Arm side", "Middle", "Glove side")),
+      # Outcomes
+      swing  = description %in% swing_desc,
+      whiff  = description %in% whiff_desc,
+      csw    = whiff | description == "called_strike",
+      chase  = swing & !in_zone,
+      bbe    = description == "hit_into_play" & !is.na(launch_speed),
+      hard_hit = bbe & launch_speed >= 95,
+      gb     = bbe & bb_type == "ground_ball",
+      xwoba_con = if_else(bbe, estimated_woba_using_speedangle, NA_real_),
+      pa_end = coalesce(woba_denom, 0) == 1,
+      xwoba_pa = case_when(pa_end & bbe ~ estimated_woba_using_speedangle,
+                           pa_end       ~ woba_value,
+                           TRUE         ~ NA_real_),
+      is_k   = str_detect(coalesce(events, ""), "strikeout"),
+      is_bb  = events %in% c("walk"),
+      run_value = -delta_run_exp,   # pitcher's perspective (+ = good)
+      count_bucket = case_when(balls == 0 & strikes == 0 ~ "0-0",
+                               strikes == 2              ~ "Two strikes",
+                               balls > strikes           ~ "Behind",
+                               strikes > balls           ~ "Ahead",
+                               TRUE                      ~ "Even"),
+      pitch_team = if_else(inning_topbot == "Top", home_team, away_team),
+      home_game  = pitch_team == home_team,
+      month      = floor_date(game_date, "month"),
+      pitch_group = case_when(pitch_type %in% c("FF", "SI", "FC") ~ "Fastball",
+                              pitch_type %in% c("SL", "ST", "CU", "KC", "SV") ~ "Breaking",
+                              pitch_type %in% c("CH", "FS") ~ "Offspeed",
+                              TRUE ~ NA_character_)
+    ) |>
+    select(-vy_f, -t_f, -vz_f)
+}
+
+castillo <- prep(castillo_all, "Castillo")
+lord     <- prep(lord_raw, "Lord")
+both     <- bind_rows(castillo, lord)
+
+# Helper: Cohen's h for two proportions
+cohens_h_manual <- function(p1, p2) 2 * asin(sqrt(p1)) - 2 * asin(sqrt(p2))
+
+# Helper: pitch-type summary used throughout
+pitch_summary <- function(df) {
+  df |>
+    summarise(
+      n        = n(),
+      velo     = mean(release_speed, na.rm = TRUE),
+      ivb      = mean(ivb_in, na.rm = TRUE),
+      hb_arm   = mean(hb_arm_in, na.rm = TRUE),
+      spin     = mean(release_spin_rate, na.rm = TRUE),
+      arm_ang  = mean(arm_angle, na.rm = TRUE),
+      rel_z    = mean(release_pos_z, na.rm = TRUE),
+      ext      = mean(release_extension, na.rm = TRUE),
+      vaa      = mean(vaa, na.rm = TRUE),
+      zone_pct = mean(in_zone),
+      heart_pct = mean(heart, na.rm = TRUE),
+      whiff_pct = sum(whiff) / sum(swing),
+      csw_pct  = mean(csw),
+      chase_pct = sum(chase) / sum(!in_zone),
+      gb_pct   = sum(gb) / sum(bbe),
+      hh_pct   = sum(hard_hit) / sum(bbe),
+      xwoba    = mean(xwoba_pa, na.rm = TRUE),
+      xwoba_con = mean(xwoba_con, na.rm = TRUE),
+      rv       = sum(run_value, na.rm = TRUE),
+      .groups  = "drop"
+    )
+}
+
+# Shared labels and colors
+season_fills <- c("2023" = "#2166AC", "2024" = "#67A9CF", "2025" = "#F4A582",
+                  "2026" = "#B2182B")
+season_cols <- season_fills
+arsenal <- c("FF", "SI", "SL", "CH")
+pitch_names <- c(FF = "Four-seam", SI = "Sinker", SL = "Slider", CH = "Changeup")
+
+# Pitch order within each game and across his career
+castillo_seq <- castillo |>
+  arrange(game_date, game_pk, at_bat_number, pitch_number) |>
+  group_by(game_pk) |>
+  mutate(game_pitch_no = row_number()) |>
+  ungroup() |>
+  mutate(career_pitch_no = row_number())
+
+ff <- castillo |> filter(pitch_type == "FF")
+
+# =============================================================================
+# 1. LEAD CHART — Rolling CSW% and swinging-strike rate, 2023-2026
+# =============================================================================
+
+window <- 300   # pitches per rolling window
+
+roll <- castillo_seq |>
+  mutate(csw_roll   = zoo::rollmeanr(as.numeric(csw),   window, fill = NA),
+         swstr_roll = zoo::rollmeanr(as.numeric(whiff), window, fill = NA))
+
+season_bounds <- roll |>
+  group_by(season) |>
+  summarise(start = min(career_pitch_no), end = max(career_pitch_no), .groups = "drop") |>
+  mutate(mid = (start + end) / 2)
+
+event_marks <- tibble(
+  label = c("Traded to CWS", "IL (shoulder)"),
+  pitch = c(min(roll$career_pitch_no[roll$game_date >= trade_date]),
+            max(roll$career_pitch_no[roll$game_date <= il_date]))
+)
+
+p_roll <- roll |>
+  select(career_pitch_no, CSW = csw_roll, `Swinging-strike rate` = swstr_roll) |>
+  pivot_longer(-career_pitch_no, values_drop_na = TRUE) |>
+  ggplot(aes(career_pitch_no, value, colour = name)) +
+  geom_rect(data = season_bounds, inherit.aes = FALSE,
+            aes(xmin = start, xmax = end, ymin = -Inf, ymax = Inf, fill = factor(season)),
+            alpha = 0.08) +
+  geom_line(linewidth = 0.8) +
+  geom_vline(data = event_marks, aes(xintercept = pitch), linetype = "dashed",
+             colour = "grey30") +
+  geom_label(data = event_marks, aes(x = pitch, y = c(0.37, 0.07), label = label),
+             inherit.aes = FALSE, hjust = 1.05, size = 3, label.size = 0) +
+  geom_text(data = season_bounds, aes(x = mid, y = 0.40, label = season),
+            inherit.aes = FALSE, fontface = "bold") +
+  scale_fill_manual(values = season_fills, guide = "none") +
+  scale_colour_manual(values = c(CSW = "#B2182B", `Swinging-strike rate` = "#2166AC")) +
+  scale_y_continuous(labels = percent, limits = c(0.05, 0.41)) +
+  labs(title = "A two-step decline: Castillo's bat-missing, pitch by pitch",
+       subtitle = paste0("Rolling ", window, "-pitch averages, 2023-2026"),
+       x = "Career pitch number (2023-2026)", y = NULL, colour = NULL) +
+  theme(legend.position = "top")
+p_roll
+ggsave(file.path(fig_dir, "v1_rolling_csw_swstr.png"), p_roll, width = 12, height = 5, dpi = 300)
+
+
+# =============================================================================
+# 2. PART 1 — The Two-Step Decline (2023-2026)
+# =============================================================================
+
+# ---- 1.1 Season-level table: pitch-data rates + FanGraphs model values ------
+season_rates <- castillo |>
+  group_by(season) |>
+  summarise(
+    pitches = n(),
+    PA      = sum(pa_end),
+    K_pct   = sum(is_k) / sum(pa_end),
+    BB_pct  = sum(is_bb) / sum(pa_end),
+    CSW_pct = mean(csw),
+    SwStr_pct = mean(whiff),
+    GB_pct  = sum(gb) / sum(bbe),
+    xwOBA   = mean(xwoba_pa, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  mutate(K_BB_pct = K_pct - BB_pct)
+
+# Values copied from FanGraphs (Luis Castillo player page, retrieved Dec 2026).
+# Statcast-derived rates above will differ slightly from FanGraphs' (e.g., CSW).
+fg <- tribble(
+  ~season, ~ERA, ~FIP, ~xFIP, ~SIERA, ~Stuff_plus, ~Location_plus, ~Pitching_plus,
+  2023,    3.34, 3.81, 3.81,  3.74,   107,         101,            107,
+  2024,    3.64, 3.91, 3.82,  3.79,   103,         103,            105,
+  2025,    3.54, 3.88, 4.09,  4.03,    98,         107,            103,
+  2026,    5.85, 5.04, 4.67,  4.49,    96,         108,            102
+)
+
+fg_pitch_stuff <- tribble(
+  ~season, ~pitch_type, ~fg_stuff_plus,
+  2023, "FF", 107, 2023, "SI", 100, 2023, "SL", 117, 2023, "CH", 100,
+  2024, "FF",  99, 2024, "SI",  98, 2024, "SL", 119, 2024, "CH",  96,
+  2025, "FF", 102, 2025, "SI",  87, 2025, "SL", 108, 2025, "CH",  83,
+  2026, "FF",  96, 2026, "SI",  93, 2026, "SL", 103, 2026, "CH",  83
+)
+
+tbl_season <- season_rates |>
+  left_join(fg, by = "season") |>
+  select(season, ERA, FIP, xFIP, SIERA, K_pct, BB_pct, K_BB_pct, CSW_pct,
+         SwStr_pct, GB_pct, xwOBA, Stuff_plus, Location_plus, Pitching_plus) |>
+  gt() |>
+  tab_header(title = "Luis Castillo, 2023-2026",
+             subtitle = "Rates from Statcast pitch data; ERA estimators and Stuff+/Location+ from FanGraphs") |>
+  fmt_percent(columns = c(K_pct, BB_pct, K_BB_pct, CSW_pct, SwStr_pct, GB_pct), decimals = 1) |>
+  fmt_number(columns = c(ERA, FIP, xFIP, SIERA), decimals = 2) |>
+  fmt_number(columns = xwOBA, decimals = 3) |>
+  cols_label(season = "Season", K_pct = "K%", BB_pct = "BB%", K_BB_pct = "K-BB%",
+             CSW_pct = "CSW%", SwStr_pct = "SwStr%", GB_pct = "GB%",
+             Stuff_plus = "Stuff+", Location_plus = "Location+",
+             Pitching_plus = "Pitching+") |>
+  data_color(columns = c(K_BB_pct, Stuff_plus), palette = "RdYlGn")
+tbl_season
+gtsave(tbl_season, file.path(tab_dir, "part1_season_table.html"))
+
+# ---- 1.2 Whiff rate by pitch and season (dot plot) -----------------------------
+whiff_pitch <- castillo |>
+  filter(pitch_type %in% arsenal) |>
+  group_by(pitch_type, season) |>
+  summarise(whiff_pct = sum(whiff) / sum(swing), swings = sum(swing), .groups = "drop") |>
+  mutate(pitch = factor(pitch_names[pitch_type], rev(pitch_names)))
+
+p_whiff_dots <- ggplot(whiff_pitch, aes(whiff_pct, pitch)) +
+  geom_line(aes(group = pitch), colour = "grey70", linewidth = 1.2) +
+  geom_point(aes(colour = factor(season)), size = 4) +
+  geom_text(data = filter(whiff_pitch, season %in% c(2023, 2026)),
+            aes(label = percent(whiff_pct, 0.1), colour = factor(season)),
+            vjust = -1.1, size = 3, show.legend = FALSE) +
+  scale_colour_manual(values = season_fills) +
+  scale_x_continuous(labels = percent) +
+  labs(title = "Whiff rate by pitch: the slider is the one that broke in 2026",
+       x = "Whiffs per swing", y = NULL, colour = "Season")
+p_whiff_dots
+ggsave(file.path(fig_dir, "v2_whiff_by_pitch.png"), p_whiff_dots, width = 8, height = 4.5, dpi = 300)
+
+# ---- 1.3 Movement stability plot with 95% ellipses ---------------------------
+p_move <- castillo |>
+  filter(pitch_type %in% c("FF", "SI", "SL", "CH")) |>
+  ggplot(aes(hb_arm_in, ivb_in, colour = factor(season))) +
+  geom_point(alpha = 0.06, size = 0.6) +
+  stat_ellipse(level = 0.95, linewidth = 0.9) +
+  geom_hline(yintercept = 0, colour = "grey60") +
+  geom_vline(xintercept = 0, colour = "grey60") +
+  facet_wrap(~ factor(pitch_type, c("FF", "SI", "SL", "CH")), nrow = 1) +
+  coord_cartesian(xlim = c(-12, 25), ylim = c(-10, 20)) +   # trims a few tracking outliers
+  scale_colour_viridis_d(end = 0.9) +
+  labs(title = "Castillo pitch movement by season",
+       subtitle = "Fastball shapes settle after 2024; the slider shifts up in 2026",
+       x = "Horizontal break, arm side (in)", y = "Induced vertical break (in)",
+       colour = "Season")
+p_move
+ggsave(file.path(fig_dir, "part1_movement_ellipses.png"), p_move, width = 12, height = 4.5, dpi = 300)
+
+# ---- 1.4 Mixed-effects models: CSW% and whiff rate by season ------------------
+#     Mixed-effects logistic model with a random intercept for each game.
+m_csw <- glmer(csw ~ factor(season) + (1 | game_pk), data = castillo,
+               family = binomial)
+summary(m_csw)
+exp(fixef(m_csw))   # odds ratios vs 2023
+
+m_whiff <- glmer(whiff ~ factor(season) + (1 | game_pk), data = castillo,
+                 family = binomial)
+summary(m_whiff)
+
+# (c) Game-level comparison (each start = one observation)
+
+# =============================================================================
+# 3. WHAT DIDN'T BREAK — contact quality and command
+# =============================================================================
+
+# ---- 3.1 Exit velocity: 2026 vs. each earlier season ---------------------------
+ev <- castillo |>
+  filter(bbe, !is.na(launch_speed), pitch_type %in% c("FF", "SI", "SL", "CH")) |>
+  mutate(season_f   = relevel(factor(season), ref = "2026"),   # 2026 = baseline
+         pitch_type = factor(pitch_type, c("FF", "SI", "SL", "CH")),
+         batter     = factor(batter))
+
+# ---- EV1. Descriptive table: overall and by pitch -----------------------------
+ev_summary <- function(df) {
+  df |>
+    summarise(bbe = n(),
+              avg_ev = mean(launch_speed),
+              median_ev = median(launch_speed),
+              ev90 = quantile(launch_speed, 0.90),       # top-end damage
+              hard_hit = mean(launch_speed >= 95),
+              barrel = mean(launch_speed_angle == 6, na.rm = TRUE),
+              avg_la = mean(launch_angle, na.rm = TRUE),
+              .groups = "drop")
+}
+
+ev_overall  <- ev |> group_by(season) |> ev_summary()
+ev_by_pitch <- ev |> group_by(pitch_type, season) |> ev_summary()
+ev_overall
+ev_by_pitch |> print(n = Inf)
+
+# ---- EV4. Mixed model: exit velocity adjusted for pitch, location and hitter ------
+# Random intercepts for game and batter, so a few big games or a few
+# hard-hitting batters don't drive the result. Coefficients for 2023/2024/2025
+# are the EV difference vs. 2026 (negative = less EV than 2026).
+m_ev <- lmer(launch_speed ~ season_f + pitch_type + plate_x_arm + I(plate_z - 2.5) +
+               I((plate_z - 2.5)^2) + (1 | game_pk) + (1 | batter),
+             data = ev)
+summary(m_ev)
+
+ev_effects <- {
+  est <- fixef(m_ev)
+  ci  <- confint(m_ev, parm = "beta_", method = "Wald")
+  tibble(term = names(est), estimate = est, lo = ci[names(est), 1], hi = ci[names(est), 2])
+} |>
+  filter(str_detect(term, "season_f")) |>
+  mutate(season = str_remove(term, "season_f"),
+         # flip sign so it reads "2026 minus that season"
+         diff_2026 = -estimate, diff_lo = -hi, diff_hi = -lo)
+ev_effects
+
+p_ev_effects <- ggplot(ev_effects, aes(diff_2026, paste("2026 vs", season))) +
+  geom_vline(xintercept = 0, colour = "grey50") +
+  geom_pointrange(aes(xmin = diff_lo, xmax = diff_hi), colour = "#B2182B", size = 0.6) +
+  labs(title = "How much harder was Castillo hit in 2026?",
+       subtitle = "Mixed-model difference in exit velocity (mph), adjusted for pitch type,\nlocation, game and batter; bars = 95% CI",
+       x = "2026 minus earlier season (mph)", y = NULL)
+p_ev_effects
+ggsave(file.path(fig_dir, "ev3_mixed_model_effects.png"), p_ev_effects, width = 8, height = 4, dpi = 300)
+
+# Does the 2026 change differ by pitch? (season x pitch interaction)
+m_ev_int <- lmer(launch_speed ~ season_f * pitch_type + plate_x_arm + I(plate_z - 2.5) +
+                   I((plate_z - 2.5)^2) + (1 | game_pk) + (1 | batter),
+                 data = ev)
+anova(m_ev, m_ev_int)   # likelihood-ratio test for the interaction
+
+# ---- 3.2 Hard-hit balls and barrels --------------------------------------------
+hb <- castillo |>
+  mutate(barrel = bbe & coalesce(launch_speed_angle, 0) == 6,
+         season_f = relevel(factor(season), ref = "2026"))
+
+# Plate appearances, with flags for how each one ended
+pa_df <- hb |>
+  filter(pa_end) |>
+  mutate(hh_pa = hard_hit, barrel_pa = barrel)
+
+bbe_df <- hb |>
+  filter(bbe) |>
+  mutate(batter = factor(batter))
+
+# ---- HB1. Counts and rates by season ----------------------------------------------
+hh_table <- pa_df |>
+  group_by(season) |>
+  summarise(PA = n(),
+            BBE = sum(bbe),
+            hard_hit = sum(hard_hit),
+            barrels = sum(barrel),
+            strikeouts = sum(is_k),
+            .groups = "drop") |>
+  mutate(hard_hit_per_bbe = hard_hit / BBE,
+         barrel_per_bbe   = barrels / BBE,
+         hard_hit_per_pa  = hard_hit / PA,
+         barrel_per_pa    = barrels / PA,
+         bbe_per_pa       = BBE / PA,
+         k_pct            = strikeouts / PA)
+hh_table
+
+hh_table |>
+  select(season, PA, BBE, hard_hit, barrels, hard_hit_per_bbe, barrel_per_bbe,
+         hard_hit_per_pa, barrel_per_pa, bbe_per_pa) |>
+  gt() |>
+  tab_header(title = "Hard-hit balls and barrels allowed, 2023-2026",
+             subtitle = "Hard-hit = 95+ mph; barrel = Statcast barrel") |>
+  fmt_percent(columns = c(hard_hit_per_bbe, barrel_per_bbe, hard_hit_per_pa,
+                          barrel_per_pa, bbe_per_pa), decimals = 1) |>
+  cols_label(season = "Season", hard_hit = "Hard-hit", barrels = "Barrels",
+             hard_hit_per_bbe = "Hard-hit / BBE", barrel_per_bbe = "Barrel / BBE",
+             hard_hit_per_pa = "Hard-hit / PA", barrel_per_pa = "Barrel / PA",
+             bbe_per_pa = "Balls in play / PA") |>
+  gtsave(file.path(tab_dir, "hardhit_barrels_by_season.html"))
+
+# By pitch
+hh_by_pitch <- bbe_df |>
+  filter(pitch_type %in% names(pitch_names)) |>
+  group_by(pitch_type, season) |>
+  summarise(BBE = n(), hard_hit = sum(hard_hit), barrels = sum(barrel),
+            hard_hit_rate = mean(hard_hit), barrel_rate = mean(barrel), .groups = "drop")
+hh_by_pitch |> print(n = Inf)
+
+# ---- HB2. Charts ---------------------------------------------------------------------
+# Rates with exact binomial 95% CIs, per BBE and per PA
+rate_ci <- function(x, n) {
+  ci <- binom.test(x, n)$conf.int
+  tibble(rate = x / n, lo = ci[1], hi = ci[2])
+}
+
+hh_rates <- bind_rows(
+  hh_table |> rowwise() |> mutate(rate_ci(hard_hit, BBE)) |>
+    mutate(metric = "Hard-hit", denom = "Per ball in play"),
+  hh_table |> rowwise() |> mutate(rate_ci(barrels, BBE)) |>
+    mutate(metric = "Barrel", denom = "Per ball in play"),
+  hh_table |> rowwise() |> mutate(rate_ci(hard_hit, PA)) |>
+    mutate(metric = "Hard-hit", denom = "Per plate appearance"),
+  hh_table |> rowwise() |> mutate(rate_ci(barrels, PA)) |>
+    mutate(metric = "Barrel", denom = "Per plate appearance")
+) |>
+  ungroup() |>
+  select(season, metric, denom, rate, lo, hi)
+
+p_hh_rates <- ggplot(hh_rates, aes(factor(season), rate, colour = factor(season))) +
+  geom_pointrange(aes(ymin = lo, ymax = hi), size = 0.5) +
+  geom_text(aes(label = percent(rate, 0.1)), nudge_x = 0.3, size = 3, show.legend = FALSE) +
+  facet_grid(metric ~ denom, scales = "free_y") +
+  scale_colour_manual(values = season_cols, guide = "none") +
+  scale_y_continuous(labels = percent) +
+  labs(title = "Hard-hit balls and barrels allowed, 2023-2026",
+       subtitle = "Points = rate; bars = exact 95% confidence interval",
+       x = NULL, y = NULL)
+p_hh_rates
+ggsave(file.path(fig_dir, "hb1_rates_by_season.png"), p_hh_rates, width = 9, height = 6, dpi = 300)
+# ---- HB4. Mixed-effects logistic models (per ball in play) ------------------------
+# Adjusted for pitch type and location, with random intercepts for game and batter.
+# Season coefficients are vs. 2026; odds ratios > 1 mean MORE damaging contact
+# than in 2026, < 1 mean less.
+ctrl <- glmerControl(optimizer = "bobyqa")
+
+m_hh_bbe <- glmer(hard_hit ~ season_f + pitch_type + plate_x_arm + I(plate_z - 2.5) +
+                    I((plate_z - 2.5)^2) + (1 | game_pk) + (1 | batter),
+                  data = filter(bbe_df, pitch_type %in% names(pitch_names)),
+                  family = binomial, control = ctrl)
+
+m_brl_bbe <- glmer(barrel ~ season_f + pitch_type + plate_x_arm + I(plate_z - 2.5) +
+                     I((plate_z - 2.5)^2) + (1 | game_pk) + (1 | batter),
+                   data = filter(bbe_df, pitch_type %in% names(pitch_names)),
+                   family = binomial, control = ctrl)
+
+odds_table <- function(model, label) {
+  est <- fixef(model)
+  ci  <- confint(model, parm = "beta_", method = "Wald")
+  keep <- str_detect(names(est), "season_f")
+  tibble(outcome = label,
+         season = str_remove(names(est)[keep], "season_f"),
+         odds_ratio_vs_2026 = exp(est[keep]),
+         lo = exp(ci[names(est)[keep], 1]),
+         hi = exp(ci[names(est)[keep], 2]))
+}
+
+hh_or <- bind_rows(odds_table(m_hh_bbe, "Hard-hit (per BBE)"),
+                   odds_table(m_brl_bbe, "Barrel (per BBE)"))
+hh_or
+
+# ---- HB5. Per-PA models: damaging contact as a share of all plate appearances ----
+# Fewer strikeouts means more balls in play, so per-PA rates can rise even when
+# per-BBE rates don't.
+pa_model_df <- pa_df |> mutate(batter = factor(batter))
+
+m_hh_pa <- glmer(hh_pa ~ season_f + (1 | game_pk) + (1 | batter),
+                 data = pa_model_df, family = binomial, control = ctrl)
+m_brl_pa <- glmer(barrel_pa ~ season_f + (1 | game_pk) + (1 | batter),
+                  data = pa_model_df, family = binomial, control = ctrl)
+
+hh_or_pa <- bind_rows(odds_table(m_hh_pa, "Hard-hit (per PA)"),
+                      odds_table(m_brl_pa, "Barrel (per PA)"))
+hh_or_pa
+
+p_or <- bind_rows(hh_or, hh_or_pa) |>
+  mutate(outcome = factor(outcome, c("Hard-hit (per BBE)", "Barrel (per BBE)",
+                                     "Hard-hit (per PA)", "Barrel (per PA)"))) |>
+  ggplot(aes(odds_ratio_vs_2026, season)) +
+  geom_vline(xintercept = 1, colour = "grey50") +
+  geom_pointrange(aes(xmin = lo, xmax = hi), colour = "#B2182B") +
+  facet_wrap(~ outcome, nrow = 1) +
+  scale_x_log10() +
+  labs(title = "Odds of damaging contact in each season vs. 2026",
+       subtitle = "Mixed-effects logistic models (game and batter random effects); 95% CIs.\nLeft of 1 = less damaging contact than in 2026.",
+       x = "Odds ratio vs. 2026 (log scale)", y = NULL)
+p_or
+ggsave(file.path(fig_dir, "hb4_odds_ratios.png"), p_or, width = 12, height = 4, dpi = 300)
+
+# ---- 3.3 Command: attack-zone mix, 2023 vs. 2026 -------------------------------
+cmd_pitches <- c("FF", "SI", "SL", "CH")
+cmd_years   <- c(2023, 2026)
+
+cmd <- castillo |>
+  filter(pitch_type %in% cmd_pitches, season %in% cmd_years,
+         !is.na(plate_x), !is.na(plate_z)) |>
+  mutate(
+    pitch_type = factor(pitch_type, cmd_pitches,
+                        labels = c("Four-seam", "Sinker", "Slider", "Changeup")),
+    season = factor(season),
+    # Savant-style attack zones: heart / shadow / chase / waste
+    attack_zone = case_when(
+      heart  ~ "Heart",
+      shadow ~ "Shadow",
+      abs(plate_x) <= 1.658 & abs(z_norm - 0.5) <= 1.0 ~ "Chase",
+      TRUE ~ "Waste"),
+    attack_zone = factor(attack_zone, c("Heart", "Shadow", "Chase", "Waste")),
+    # Height scaled to a standard zone (1.5-3.5 ft) so batters of different
+    # heights line up on the same grid
+    plate_z_std = 1.5 + z_norm * 2
+  )
+
+zone_rect <- annotate("rect", xmin = -0.83, xmax = 0.83, ymin = 1.5, ymax = 3.5,
+                      fill = NA, colour = "black", linewidth = 0.6)
+heart_rect <- annotate("rect", xmin = -0.558, xmax = 0.558, ymin = 1.83, ymax = 3.17,
+                       fill = NA, colour = "black", linetype = "dashed", linewidth = 0.4)
+
+attack_share <- cmd |>
+  count(pitch_type, season, attack_zone) |>
+  group_by(pitch_type, season) |>
+  mutate(share = n / sum(n)) |>
+  ungroup()
+
+p_attack <- ggplot(attack_share, aes(season, share, fill = attack_zone)) +
+  geom_col(width = 0.7) +
+  geom_text(aes(label = percent(share, 1)), position = position_stack(vjust = 0.5), size = 3) +
+  facet_wrap(~ pitch_type, nrow = 1) +
+  scale_fill_manual(values = c(Heart = "#B2182B", Shadow = "#F4A582",
+                               Chase = "#92C5DE", Waste = "#4393C3")) +
+  scale_y_continuous(labels = percent) +
+  labs(title = "Attack-zone mix by pitch: 2023 vs. 2026",
+       subtitle = "Heart = middle of the zone; Shadow = edges; Chase/Waste = out of the zone",
+       x = NULL, y = "Share of pitches", fill = NULL)
+p_attack
+ggsave(file.path(fig_dir, "command_attack_zones.png"), p_attack, width = 11, height = 5, dpi = 300)
+
+# Test: did each pitch's attack-zone mix change? (chi-square + Cramér's V)
+attack_tests <- cmd |>
+  group_by(pitch_type) |>
+  group_map(~ {
+    tab <- table(.x$season, .x$attack_zone)
+    ct  <- suppressWarnings(chisq.test(tab))
+    tibble(pitch_type = .y$pitch_type, chisq = unname(ct$statistic),
+           p_value = ct$p.value, cramers_v = cramers_v(tab)$Cramers_v_adjusted)
+  }) |>
+  bind_rows()
+attack_tests
+
+# Heart% 2023 vs 2026 for each pitch, with Cohen's h
+heart_tests <- cmd |>
+  group_by(pitch_type) |>
+  group_map(~ {
+    a <- filter(.x, season == "2023"); b <- filter(.x, season == "2026")
+    x <- c(sum(a$heart, na.rm = TRUE), sum(b$heart, na.rm = TRUE))
+    n <- c(sum(!is.na(a$heart)), sum(!is.na(b$heart)))
+    pt <- prop.test(x, n)
+    tibble(pitch_type = .y$pitch_type, heart_2023 = x[1] / n[1], heart_2026 = x[2] / n[2],
+           cohens_h = cohens_h_manual(x[2] / n[2], x[1] / n[1]), p_value = pt$p.value)
+  }) |>
+  bind_rows()
+heart_tests
+
+# MISTAKE-PENALTY MODELS: did the same locations get punished harder in 2026?
+# Framing: Castillo didn't miss over the middle more often in 2026; his
+# misses stopped getting away with it.
+# -----------------------------------------------------------------------------
+
+mist <- castillo |>
+  filter(pitch_type %in% c("FF", "SI", "SL", "CH"), season %in% c(2023, 2026),
+         bbe, !is.na(xwoba_con)) |>
+  mutate(season = factor(season),
+         pitch_type = factor(pitch_type, c("FF", "SI", "SL", "CH")),
+         loc_class = factor(if_else(heart, "Heart", "Non-heart"),
+                            c("Non-heart", "Heart")))
+
+# ---- M1. Mixed model: xwOBA on contact ~ season x heart -----------------------
+# The season:heart interaction asks whether a middle-of-the-zone pitch cost
+# more in 2026 than in 2023, beyond any overall change.
+m_mistake <- lmer(xwoba_con ~ season * loc_class + pitch_type + (1 | game_pk),
+                  data = mist)
+summary(m_mistake)
+confint(m_mistake, parm = "beta_", method = "Wald")
+
+# Model-based means for each season x location cell (averaged over pitch types)
+mist_grid <- expand_grid(season = factor(c(2023, 2026)),
+                         loc_class = factor(c("Non-heart", "Heart"), c("Non-heart", "Heart")),
+                         pitch_type = factor(c("FF", "SI", "SL", "CH"), c("FF", "SI", "SL", "CH")))
+mist_grid$pred <- predict(m_mistake, newdata = mist_grid, re.form = NA)
+mist_means <- mist_grid |>
+  group_by(season, loc_class) |>
+  summarise(pred_xwoba_con = mean(pred), .groups = "drop")
+mist_means
+
+
+# =============================================================================
+# 4. CAUSE 1 — The sinker (vs. Brad Lord)
+# =============================================================================
+
+sinkers <- both |> filter(pitch_type == "SI")
+
+# ---- C1.1 Castillo vs Lord sinker table -------------------------------------
+tbl_si <- sinkers |>
+  filter(season >= 2025) |>
+  group_by(pitcher_lab, season) |>
+  pitch_summary() |>
+  left_join(
+    sinkers |> filter(season >= 2025) |>
+      group_by(pitcher_lab, season) |>
+      summarise(arm_side_pct = mean(horiz_bin == "Arm side"),
+                glove_side_pct = mean(horiz_bin == "Glove side"),
+                shadow_pct = mean(shadow, na.rm = TRUE), .groups = "drop"),
+    by = c("pitcher_lab", "season")) |>
+  select(pitcher_lab, season, n, velo, ivb, hb_arm, ext, rel_z, arm_ang,
+         zone_pct, heart_pct, shadow_pct, arm_side_pct, glove_side_pct,
+         gb_pct, hh_pct, xwoba, xwoba_con) |>
+  gt(groupname_col = "pitcher_lab") |>
+  tab_header(title = "Sinker comparison: Castillo vs. Brad Lord (2025-2026)") |>
+  fmt_number(columns = c(velo, ivb, hb_arm, arm_ang), decimals = 1) |>
+  fmt_number(columns = c(ext, rel_z), decimals = 2) |>
+  fmt_percent(columns = c(zone_pct, heart_pct, shadow_pct, arm_side_pct,
+                          glove_side_pct, gb_pct, hh_pct), decimals = 1) |>
+  fmt_number(columns = c(xwoba, xwoba_con), decimals = 3)
+tbl_si
+gtsave(tbl_si, file.path(tab_dir, "cause1_sinker_vs_lord.html"))
+
+# ---- C1.2 Sinker horizontal-location ridgelines (Castillo by year + Lord) ------
+ridge_df <- both |>
+  filter(pitch_type == "SI", !is.na(plate_x_arm),
+         (pitcher_lab == "Castillo") | (pitcher_lab == "Lord" & season == 2026)) |>
+  mutate(group = factor(paste(pitcher_lab, season),
+                        rev(c(paste("Castillo", 2023:2026), "Lord 2026"))))
+
+p_ridge <- ggplot(ridge_df, aes(plate_x_arm, group, fill = group)) +
+  geom_density_ridges(scale = 1.4, alpha = 0.8, quantile_lines = TRUE, quantiles = 2) +
+  geom_vline(xintercept = c(-0.83, 0.83), linetype = "dashed", colour = "grey40") +
+  geom_vline(xintercept = 0, colour = "grey60") +
+  scale_fill_manual(values = c("Castillo 2023" = "#2166AC", "Castillo 2024" = "#67A9CF",
+                               "Castillo 2025" = "#F4A582", "Castillo 2026" = "#B2182B",
+                               "Lord 2026" = "grey55"), guide = "none") +
+  coord_cartesian(xlim = c(-2, 2)) +
+  labs(title = "Where the sinker crossed the plate, side to side",
+       subtitle = "Line inside each curve = median; dashed lines = plate edges",
+       x = "← glove side   |   arm side →  (ft)", y = NULL)
+p_ridge
+ggsave(file.path(fig_dir, "v5_sinker_ridgelines.png"), p_ridge, width = 8, height = 5.5, dpi = 300)
+
+# ---- C1.3 Chi-square + Cramér's V ------------------------------------------
+# Castillo 2023-25 vs 2026
+tab_period <- sinkers |>
+  filter(pitcher_lab == "Castillo") |>
+  mutate(period = if_else(season == 2026, "2026", "2023-25")) |>
+  with(table(period, horiz_bin))
+tab_period
+chisq.test(tab_period)
+cramers_v(tab_period)
+
+# Castillo 2026 vs Lord 2026
+tab_vs_lord <- sinkers |>
+  filter(season == 2026) |>
+  with(table(pitcher_lab, horiz_bin))
+chisq.test(tab_vs_lord)
+cramers_v(tab_vs_lord)
+
+# ---- C1.4 Spray chart: sinker balls in play vs. left-handed hitters ------------
+spray <- both |>
+  filter(pitch_type == "SI", bbe, stand == "L", !is.na(hc_x), !is.na(hc_y),
+         (pitcher_lab == "Castillo" & season %in% c(2023, 2026)) |
+           (pitcher_lab == "Lord" & season == 2026)) |>
+  mutate(group = factor(paste(pitcher_lab, season),
+                        c("Castillo 2023", "Castillo 2026", "Lord 2026")),
+         x = (hc_x - 125.42) * 2.5,      # approximate conversion to feet
+         y = (198.27 - hc_y) * 2.5,
+         la_band = cut(launch_angle, c(-Inf, 10, 25, 50, Inf),
+                       labels = c("Ground ball (under 10 deg)", "Line drive (10-25 deg)",
+                                  "Fly ball (25-50 deg)", "Pop-up (over 50 deg)")))
+
+field <- tibble(x = c(-330 / sqrt(2), 0, 330 / sqrt(2)), y = c(330 / sqrt(2), 0, 330 / sqrt(2)))
+# Generic outfield wall: 330 ft down the lines, 400 ft to center
+arc <- tibble(a = seq(pi / 4, 3 * pi / 4, length.out = 60)) |>
+  mutate(r = 330 + 70 * sin(2 * (a - pi / 4)),
+         x = r * cos(a), y = r * sin(a))
+
+p_spray <- ggplot(spray, aes(x, y)) +
+  geom_path(data = field, colour = "grey50") +
+  geom_path(data = arc, colour = "grey75") +
+  geom_point(aes(colour = la_band), size = 2.2, alpha = 0.85) +
+  facet_wrap(~ group) +
+  coord_fixed(xlim = c(-280, 280), ylim = c(-10, 420)) +
+  scale_colour_manual(values = c("#2166AC", "#B2182B", "#F4A582", "grey60")) +
+  labs(title = "Sinker balls in play by left-handed hitters",
+       subtitle = "Left field on the left. For a lefty, the opposite field is left field.",
+       x = NULL, y = NULL, colour = NULL) +
+  theme(axis.text = element_blank(), panel.grid = element_blank(), legend.position = "bottom")
+p_spray
+ggsave(file.path(fig_dir, "v6_sinker_spray_lhh.png"), p_spray, width = 12, height = 5, dpi = 300)
+
+# ---- C1.5 Actual vs. expected results (wOBA vs. xwOBA) by pitch ---------------
+luck <- castillo |>
+  filter(pitch_type %in% arsenal, pa_end) |>
+  group_by(pitch_type, season) |>
+  summarise(PA = n(), wOBA = mean(woba_value, na.rm = TRUE),
+            xwOBA = mean(xwoba_pa, na.rm = TRUE), .groups = "drop") |>
+  mutate(pitch = factor(pitch_names[pitch_type], rev(pitch_names)))
+
+p_luck <- luck |>
+  filter(season %in% c(2023, 2026)) |>
+  ggplot(aes(y = pitch)) +
+  geom_segment(aes(x = wOBA, xend = xwOBA, yend = pitch), colour = "grey60", linewidth = 1) +
+  geom_point(aes(x = wOBA, colour = "Actual wOBA"), size = 3.5) +
+  geom_point(aes(x = xwOBA, colour = "Expected (xwOBA)"), size = 3.5) +
+  facet_wrap(~ season) +
+  scale_colour_manual(values = c("Actual wOBA" = "#2166AC", "Expected (xwOBA)" = "#B2182B")) +
+  labs(title = "Results vs. expected results, by pitch",
+       subtitle = "Gap = luck or defense. Expected above actual means results flattered him.",
+       x = "wOBA allowed", y = NULL, colour = NULL) +
+  theme(legend.position = "top")
+p_luck
+ggsave(file.path(fig_dir, "v8_woba_vs_xwoba.png"), p_luck, width = 10, height = 4.5, dpi = 300)
+
+
+# =============================================================================
+# 5. CAUSE 2 — The slider and the lost fastball/slider tunnel
+# =============================================================================
+
+sliders <- castillo |> filter(pitch_type == "SL")
+
+# ---- C2.1 Slider shape and results by season --------------------------------
+sl_year <- sliders |> group_by(season) |> pitch_summary()
+sl_year
+
+# ---- C2.2 Slider IVB and whiff% through 2026, by month ---------------------
+sl_month <- sliders |>
+  filter(season >= 2025) |>
+  group_by(season, month) |>
+  summarise(n = n(), ivb = mean(ivb_in, na.rm = TRUE),
+            whiff_pct = sum(whiff) / sum(swing), .groups = "drop") |>
+  filter(n >= 30)
+
+p_sl_month <- sl_month |>
+  pivot_longer(c(ivb, whiff_pct)) |>
+  mutate(name = recode(name, ivb = "Slider IVB (in)", whiff_pct = "Slider whiff rate")) |>
+  ggplot(aes(month, value, colour = factor(season))) +
+  geom_line() + geom_point() +
+  facet_wrap(~ name, scales = "free_y") +
+  labs(title = "Slider shape and bat-missing by month", x = NULL, y = NULL, colour = "Season")
+p_sl_month
+ggsave(file.path(fig_dir, "cause2_slider_month.png"), p_sl_month, width = 10, height = 4, dpi = 300)
+
+# ---- C2.3 Game-level: does a slider with more drop miss more bats? ---------
+# (Within one pitcher, pitch-to-pitch IVB variation is small; per-game averages
+#  are more stable.)
+sl_game <- sliders |>
+  group_by(season, game_pk) |>
+  summarise(ivb = mean(ivb_in, na.rm = TRUE),
+            velo = mean(release_speed, na.rm = TRUE),
+            swings = sum(swing), whiffs = sum(whiff), .groups = "drop") |>
+  filter(swings >= 5) |>
+  mutate(whiff_pct = whiffs / swings)
+
+m_sl_game <- glm(cbind(whiffs, swings - whiffs) ~ ivb + velo,
+                 data = sl_game, family = binomial)
+summary(m_sl_game)
+
+p_sl_game <- ggplot(sl_game, aes(ivb, whiff_pct)) +
+  geom_point(aes(size = swings, colour = factor(season)), alpha = 0.7) +
+  geom_smooth(method = "glm", method.args = list(family = binomial),
+              aes(weight = swings), formula = y ~ x, colour = "black") +
+  scale_y_continuous(labels = percent) +
+  labs(title = "Slider whiff rate vs. slider IVB, by game",
+       x = "Average slider IVB in the game (in)", y = "Whiff rate",
+       colour = "Season", size = "Swings")
+p_sl_game
+ggsave(file.path(fig_dir, "cause2_slider_ivb_whiff_game.png"), p_sl_game, width = 7, height = 5, dpi = 300)
+
+# Reconstruct each pitch's flight with Statcast's constant-acceleration model.
+# vx0/vy0/vz0 and ax/ay/az are given at y = 50 ft; the starting x/z at y = 50
+# are backed out from where the pitch crossed the plate (y = 17/12 ft).
+# =============================================================================
+# ---- C2.4 Four-seam / slider tunnel --------------------------------------------
+# Reconstructs each pitch's flight with Statcast's constant-acceleration model;
+# the starting x/z at y = 50 ft are backed out from the plate crossing.
+y_plate    <- 17 / 12
+y_decision <- 23.8      # roughly where a hitter has to commit (~0.17 s before the plate)
+
+time_to_y <- function(y, vy0, ay, y0 = 50) {
+  (-vy0 - sqrt(vy0^2 - 2 * ay * (y0 - y))) / ay
+}
+
+traj <- castillo |>
+  filter(pitch_type %in% c("FF", "SL"),
+         !is.na(vx0), !is.na(vy0), !is.na(vz0), !is.na(plate_x), !is.na(plate_z)) |>
+  mutate(t_plate = time_to_y(y_plate, vy0, ay),
+         x50 = plate_x - vx0 * t_plate - 0.5 * ax * t_plate^2,
+         z50 = plate_z - vz0 * t_plate - 0.5 * az * t_plate^2,
+         t_dec = time_to_y(y_decision, vy0, ay),
+         x_dec = x50 + vx0 * t_dec + 0.5 * ax * t_dec^2,
+         z_dec = z50 + vz0 * t_dec + 0.5 * az * t_dec^2)
+
+# Gap between the average four-seamer and average slider, by season
+tunnel <- traj |>
+  group_by(season, pitch_type) |>
+  summarise(x_dec = mean(x_dec), z_dec = mean(z_dec),
+            x_plate = mean(plate_x), z_plate = mean(plate_z),
+            rel_x = mean(release_pos_x), rel_z = mean(release_pos_z), .groups = "drop") |>
+  pivot_wider(names_from = pitch_type, values_from = c(x_dec, z_dec, x_plate, z_plate, rel_x, rel_z)) |>
+  mutate(release_gap_in  = 12 * sqrt((rel_x_FF - rel_x_SL)^2 + (rel_z_FF - rel_z_SL)^2),
+         decision_gap_in = 12 * sqrt((x_dec_FF - x_dec_SL)^2 + (z_dec_FF - z_dec_SL)^2),
+         plate_gap_in    = 12 * sqrt((x_plate_FF - x_plate_SL)^2 + (z_plate_FF - z_plate_SL)^2),
+         plate_to_decision_ratio = plate_gap_in / decision_gap_in)
+tunnel |> select(season, release_gap_in, decision_gap_in, plate_gap_in, plate_to_decision_ratio)
+# Better tunnel = small decision-point gap AND large plate gap (higher ratio).
+
+# Average flight paths (side view), sampled along y
+path_pts <- traj |>
+  group_by(season, pitch_type) |>
+  summarise(across(c(x50, z50, vx0, vy0, vz0, ax, ay, az), mean), .groups = "drop") |>
+  crossing(y = seq(50, y_plate, length.out = 60)) |>
+  mutate(t = time_to_y(y, vy0, ay),
+         x = x50 + vx0 * t + 0.5 * ax * t^2,
+         z = z50 + vz0 * t + 0.5 * az * t^2)
+
+p_tunnel <- path_pts |>
+  filter(season %in% c(2023, 2025, 2026)) |>
+  ggplot(aes(y, z, colour = pitch_type, linetype = factor(season))) +
+  geom_vline(xintercept = y_decision, colour = "grey50", linetype = "dotted") +
+  annotate("text", x = y_decision, y = max(path_pts$z) + 0.15, label = "Decision point",
+           size = 3, colour = "grey40") +
+  geom_line(linewidth = 0.9) +
+  scale_x_reverse() +
+  scale_colour_manual(values = pitch_cols[c("FF", "SL")], labels = pitch_names[c("FF", "SL")]) +
+  labs(title = "Four-seam vs. slider average flight paths (side view)",
+       subtitle = "Pitcher on the left, plate on the right",
+       x = "Distance from home plate (ft)", y = "Height (ft)",
+       colour = NULL, linetype = "Season")
+p_tunnel
+ggsave(file.path(fig_dir, "v4_tunnel_paths.png"), p_tunnel, width = 10, height = 5, dpi = 300)
+
+p_tunnel_gap <- tunnel |>
+  select(season, `At decision point` = decision_gap_in, `At the plate` = plate_gap_in) |>
+  pivot_longer(-season) |>
+  ggplot(aes(factor(season), value, fill = name)) +
+  geom_col(position = "dodge", width = 0.7) +
+  geom_text(aes(label = sprintf("%.1f", value)), position = position_dodge(0.7),
+            vjust = -0.4, size = 3) +
+  scale_fill_manual(values = c(`At decision point` = "grey60", `At the plate` = "#B2182B")) +
+  labs(title = "Distance between the average four-seamer and slider",
+       subtitle = "Small gap early + big gap late = a better tunnel",
+       x = NULL, y = "Separation (in)", fill = NULL)
+p_tunnel_gap
+ggsave(file.path(fig_dir, "v4_tunnel_gaps.png"), p_tunnel_gap, width = 7, height = 4.5, dpi = 300)
+
+
+# =============================================================================
+# 6. CAUSE 3 — The physical fade
+# =============================================================================
+
+ff26 <- ff |> filter(season == 2026)
+
+# ---- C3.1 Start-by-start release metrics with GAM smooths ------------------
+ff26_game <- ff26 |>
+  group_by(game_date, game_pk, pitch_team, home_game) |>
+  summarise(n = n(),
+            arm_angle = mean(arm_angle, na.rm = TRUE),
+            release_height = mean(release_pos_z, na.rm = TRUE),
+            velo = mean(release_speed, na.rm = TRUE),
+            .groups = "drop") |>
+  filter(n >= 8)
+
+p_release_2026 <- ff26_game |>
+  pivot_longer(c(arm_angle, release_height, velo)) |>
+  mutate(name = recode(name, arm_angle = "Arm angle (°)",
+                       release_height = "Release height (ft)",
+                       velo = "Four-seam velocity (mph)")) |>
+  ggplot(aes(game_date, value)) +
+  geom_vline(xintercept = trade_date, linetype = "dashed", colour = "grey40") +
+  geom_vline(xintercept = il_date, linetype = "dotted", colour = "red") +
+  geom_point(aes(shape = home_game), alpha = 0.7) +
+  geom_smooth(method = "gam", formula = y ~ s(x, k = 6), colour = "#D22D49") +
+  facet_wrap(~ name, ncol = 1, scales = "free_y") +
+  scale_shape_manual(values = c(`TRUE` = 16, `FALSE` = 1),
+                     labels = c(`TRUE` = "Home", `FALSE` = "Road")) +
+  labs(title = "Castillo's four-seamer release, start by start (2026)",
+       subtitle = "Dashed = trade to CWS (Aug. 1); dotted = IL placement (Sept. 24)",
+       x = NULL, y = NULL, shape = NULL)
+p_release_2026
+ggsave(file.path(fig_dir, "cause3_release_2026.png"), p_release_2026, width = 9, height = 8, dpi = 300)
+
+# ---- C3.2 Welch t-tests: early vs. late 2026, ROAD GAMES ONLY ---------------
+# Road-only removes the home-park camera change that came with the trade.
+ff26_period <- ff26 |>
+  filter(!home_game) |>
+  mutate(period = case_when(game_date <  as.Date("2026-07-01") ~ "Mar-Jun",
+                            game_date >= as.Date("2026-08-01") ~ "Aug-Sep",
+                            TRUE ~ NA_character_)) |>
+  filter(!is.na(period))
+
+count(ff26_period, period)
+for (v in c("release_pos_z", "arm_angle", "release_speed")) {
+  f <- as.formula(paste(v, "~ period"))
+  cat("\n====", v, "====\n")
+  print(t.test(f, data = ff26_period))        # Welch by default
+  print(cohens_d(f, data = ff26_period))
+}
+
+# Game-level version (one row per road start) as a robustness check
+ff26_game |>
+  filter(!home_game) |>
+  mutate(period = if_else(game_date >= as.Date("2026-08-01"), "Aug-Sep", "Before Aug")) |>
+  t.test(velo ~ period, data = _)
+
+# ---- C3.3 Four-seam velocity through a start (fatigue curves) ------------------
+velo_fatigue <- castillo_seq |>
+  filter(pitch_type == "FF", !is.na(release_speed)) |>
+  mutate(group = case_when(season == 2023 ~ "2023",
+                           season == 2026 & game_date < trade_date ~ "2026: before trade",
+                           season == 2026 ~ "2026: after trade (incl. relief)",
+                           TRUE ~ NA_character_)) |>
+  filter(!is.na(group), game_pitch_no <= 110)
+
+p_fatigue <- ggplot(velo_fatigue, aes(game_pitch_no, release_speed, colour = group)) +
+  geom_smooth(method = "gam", formula = y ~ s(x, k = 6)) +
+  scale_colour_manual(values = c("2023" = "#2166AC", "2026: before trade" = "#F4A582",
+                                 "2026: after trade (incl. relief)" = "#B2182B")) +
+  labs(title = "Four-seam velocity through a start",
+       subtitle = "GAM smooth with 95% bands; late-2026 includes short relief outings",
+       x = "Pitch number in the game", y = "Velocity (mph)", colour = NULL) +
+  theme(legend.position = "top")
+p_fatigue
+ggsave(file.path(fig_dir, "v7_velocity_by_pitch_count.png"), p_fatigue, width = 9, height = 5, dpi = 300)
+
+# Does velocity fade faster with pitch count after the trade? (interaction term)
+m_fatigue <- lmer(release_speed ~ game_pitch_no * group + (1 | game_pk), data = velo_fatigue)
+summary(m_fatigue)
+
+
+# =============================================================================
+# 7. APPENDIX — Sample-trained Stuff+ model (checked against FanGraphs)
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# Two components, each using ONLY pitch characteristics (no location, no count):
+#   A. Bat-missing:  P(whiff | swing)           — logistic GAM
+#   B. Contact:      xwOBA on contact            — Gaussian GAM (lower = better)
+# Stuff score = z(A) - z(B), scaled per pitch type so the pooled sample average
+# = 100 and 1 SD of pitcher-season averages = 10, like FanGraphs' scale.
+#
+# Trained on every Castillo (2023-26) and Lord (2025-26) pitch. Two pitchers is
+# a small, unusual training set, so read the RESULTS AS TRENDS across seasons
+# and check them against FanGraphs Stuff+ (validation at the end).
+# =============================================================================
+
+# ---- S1. Features --------------------------------------------------------------
+primary_fb <- both |>
+  filter(pitch_type == "FF") |>
+  group_by(pitcher_lab, game_pk) |>
+  summarise(fb_velo = mean(release_speed, na.rm = TRUE),
+            fb_ivb  = mean(ivb_in, na.rm = TRUE),
+            fb_hb   = mean(hb_arm_in, na.rm = TRUE), .groups = "drop")
+
+sp <- both |>
+  filter(pitch_type %in% c("FF", "SI", "SL", "ST", "CH")) |>
+  left_join(primary_fb, by = c("pitcher_lab", "game_pk")) |>
+  mutate(velo_gap = fb_velo - release_speed,
+         ivb_gap  = fb_ivb - ivb_in,
+         hb_gap   = fb_hb - hb_arm_in,
+         spin_k   = release_spin_rate / 1000,
+         is_fb    = pitch_type %in% c("FF", "SI"),
+         pitch_type = factor(pitch_type)) |>
+  drop_na(release_speed, ivb_in, hb_arm_in, release_extension, release_pos_z,
+          rel_side_ft, spin_k, arm_angle, velo_gap, ivb_gap, hb_gap)
+
+# Fastballs and secondaries get different formulas: secondaries are judged
+# partly on how different they are from the pitcher's four-seamer.
+f_whiff_fb  <- whiff ~ pitch_type + s(release_speed, k = 5) + s(ivb_in, k = 5) +
+  s(hb_arm_in, k = 5) + s(release_extension, k = 5) + s(release_pos_z, k = 5) +
+  s(spin_k, k = 5) + s(arm_angle, k = 5)
+f_whiff_sec <- whiff ~ pitch_type + s(release_speed, k = 5) + s(ivb_in, k = 5) +
+  s(hb_arm_in, k = 5) + s(spin_k, k = 5) + s(arm_angle, k = 5) +
+  s(velo_gap, k = 5) + s(ivb_gap, k = 5) + s(hb_gap, k = 5)
+f_con_fb  <- update(f_whiff_fb,  xwoba_con ~ .)
+f_con_sec <- update(f_whiff_sec, xwoba_con ~ .)
+
+fit_component <- function(df, f_whiff, f_con) {
+  list(
+    whiff = gam(f_whiff, data = filter(df, swing), family = binomial, method = "REML"),
+    con   = gam(f_con,   data = filter(df, bbe, !is.na(xwoba_con)), method = "REML")
+  )
+}
+
+sp_fb  <- sp |> filter(is_fb)  |> mutate(pitch_type = droplevels(pitch_type))
+sp_sec <- sp |> filter(!is_fb) |> mutate(pitch_type = droplevels(pitch_type))
+
+# ---- S2. Out-of-sample check (5 folds, split by game) --------------------------
+auc_fn <- function(y, p) {
+  r <- rank(p); n1 <- sum(y); n0 <- sum(!y)
+  (sum(r[y]) - n1 * (n1 + 1) / 2) / (n1 * n0)
+}
+
+cv_stuff <- function(df, f_whiff, f_con, k = 5, seed = 2027) {
+  set.seed(seed)
+  games <- unique(df$game_pk)
+  fold <- sample(rep(1:k, length.out = length(games)))[match(df$game_pk, games)]
+  map_dfr(1:k, function(i) {
+    m <- fit_component(df[fold != i, ], f_whiff, f_con)
+    test <- df[fold == i, ]
+    sw <- filter(test, swing); cn <- filter(test, bbe, !is.na(xwoba_con))
+    tibble(fold = i,
+           whiff_auc = auc_fn(sw$whiff, predict(m$whiff, sw, type = "response")),
+           contact_r = cor(cn$xwoba_con, predict(m$con, cn)))
+  })
+}
+
+cv_results <- bind_rows(
+  cv_stuff(sp_fb,  f_whiff_fb,  f_con_fb)  |> mutate(group = "Fastballs"),
+  cv_stuff(sp_sec, f_whiff_sec, f_con_sec) |> mutate(group = "Secondaries")
+)
+cv_results |> group_by(group) |>
+  summarise(whiff_auc = mean(whiff_auc), contact_r = mean(contact_r))
+# Expect weak contact correlations: contact quality depends heavily on location
+# and the hitter, which Stuff+ ignores by design.
+
+# ---- S3. Fit on everything and score every pitch -------------------------------
+m_fb  <- fit_component(sp_fb,  f_whiff_fb,  f_con_fb)
+m_sec <- fit_component(sp_sec, f_whiff_sec, f_con_sec)
+
+scored <- bind_rows(
+  sp_fb  |> mutate(p_whiff = predict(m_fb$whiff,  sp_fb,  type = "response"),
+                   p_con   = predict(m_fb$con,    sp_fb)),
+  sp_sec |> mutate(p_whiff = predict(m_sec$whiff, sp_sec, type = "response"),
+                   p_con   = predict(m_sec$con,   sp_sec))
+) |>
+  group_by(pitch_type) |>
+  mutate(raw_stuff = as.numeric(scale(p_whiff)) - as.numeric(scale(p_con))) |>
+  ungroup()
+
+# Pitcher-season averages, then put on a 100 / SD-10 scale within each pitch type
+stuff_season <- scored |>
+  group_by(pitcher_lab, season, pitch_type) |>
+  summarise(n = n(), raw = mean(raw_stuff),
+            p_whiff = mean(p_whiff), p_con = mean(p_con),
+            velo = mean(release_speed), ivb = mean(ivb_in), hb = mean(hb_arm_in),
+            .groups = "drop") |>
+  filter(n >= 50) |>
+  group_by(pitch_type) |>
+  # Pitch types with only one pitcher-season (Lord's sweeper) can't be scaled; set to 100
+  mutate(stuff_plus = if (n() > 1) 100 + 10 * (raw - mean(raw)) / sd(raw) else 100) |>
+  ungroup()
+stuff_season |> arrange(pitch_type, pitcher_lab, season) |> print(n = Inf)
+
+# Overall arsenal Stuff+ for each pitcher-season (usage-weighted)
+stuff_overall <- stuff_season |>
+  group_by(pitcher_lab, season) |>
+  summarise(arsenal_stuff_plus = weighted.mean(stuff_plus, n), .groups = "drop")
+stuff_overall
+
+# ---- S4. Charts ------------------------------------------------------------------
+p_stuff_trend <- stuff_season |>
+  filter(pitcher_lab == "Castillo", pitch_type %in% arsenal) |>
+  mutate(pitch = factor(pitch_names[as.character(pitch_type)], pitch_names)) |>
+  ggplot(aes(season, stuff_plus, colour = pitch)) +
+  geom_hline(yintercept = 100, colour = "grey60") +
+  geom_line(linewidth = 1) +
+  geom_point(size = 3) +
+  geom_text(aes(label = round(stuff_plus)), vjust = -1, size = 3, show.legend = FALSE) +
+  scale_colour_manual(values = setNames(pitch_cols[arsenal], pitch_names)) +
+  scale_x_continuous(breaks = 2023:2026) +
+  labs(title = "Castillo's arsenal by model Stuff+, 2023-2026",
+       subtitle = "Sample-trained (Castillo + Lord); 100 = sample average for that pitch type",
+       x = NULL, y = "Stuff+ (model)", colour = NULL)
+p_stuff_trend
+ggsave(file.path(fig_dir, "stuff_arsenal_trend.png"), p_stuff_trend, width = 9, height = 5, dpi = 300)
+
+# Which part changed? Bat-missing vs. contact components by season
+p_stuff_parts <- stuff_season |>
+  filter(pitcher_lab == "Castillo", pitch_type %in% arsenal) |>
+  mutate(pitch = factor(pitch_names[as.character(pitch_type)], pitch_names)) |>
+  select(pitch, season, `Predicted whiff rate` = p_whiff,
+         `Predicted xwOBA on contact` = p_con) |>
+  pivot_longer(-c(pitch, season)) |>
+  ggplot(aes(season, value, colour = pitch)) +
+  geom_line(linewidth = 1) + geom_point(size = 2.5) +
+  facet_wrap(~ name, scales = "free_y") +
+  scale_colour_manual(values = setNames(pitch_cols[arsenal], pitch_names)) +
+  scale_x_continuous(breaks = 2023:2026) +
+  labs(title = "What the model sees changing in each pitch",
+       x = NULL, y = NULL, colour = NULL)
+p_stuff_parts
+ggsave(file.path(fig_dir, "stuff_components.png"), p_stuff_parts, width = 11, height = 4.5, dpi = 300)
+
+# Castillo vs. Lord sinker on the same scale
+stuff_season |> filter(pitch_type == "SI") |> select(pitcher_lab, season, n, stuff_plus, velo, ivb, hb)
+
+# ---- S5. Validate against FanGraphs Stuff+ ----------------------------------------
+stuff_val <- stuff_season |>
+  filter(pitcher_lab == "Castillo") |>
+  mutate(pitch_type = as.character(pitch_type)) |>
+  inner_join(fg_pitch_stuff, by = c("season", "pitch_type"))
+
+cor.test(stuff_val$stuff_plus, stuff_val$fg_stuff_plus, method = "spearman", exact = FALSE)
+
+# Within-pitch trend agreement: does the model move the same direction as
+# FanGraphs from year to year?
+stuff_val |>
+  arrange(pitch_type, season) |>
+  group_by(pitch_type) |>
+  mutate(model_change = stuff_plus - lag(stuff_plus),
+         fg_change = fg_stuff_plus - lag(fg_stuff_plus),
+         same_direction = sign(model_change) == sign(fg_change)) |>
+  filter(!is.na(model_change)) |>
+  select(pitch_type, season, model_change, fg_change, same_direction)
+
+p_stuff_val <- ggplot(stuff_val, aes(fg_stuff_plus, stuff_plus, colour = pitch_type)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "grey60") +
+  geom_path(aes(group = pitch_type), arrow = arrow(length = unit(0.15, "cm")), alpha = 0.6) +
+  geom_point(size = 3) +
+  geom_text(aes(label = season), vjust = -0.9, size = 2.8, show.legend = FALSE) +
+  scale_colour_manual(values = pitch_cols) +
+  labs(title = "Model Stuff+ vs. FanGraphs Stuff+ (Castillo, 2023-2026)",
+       subtitle = "Arrows follow each pitch from 2023 to 2026",
+       x = "FanGraphs Stuff+", y = "Model Stuff+", colour = "Pitch")
+p_stuff_val
+ggsave(file.path(fig_dir, "stuff_vs_fangraphs.png"), p_stuff_val, width = 7, height = 5.5, dpi = 300)
+
+save(castillo, lord, both, models, file = file.path(OUT_DIR, "castillo_session.RData"))
+
+message("Done. Figures, tables, results and models are in ./", OUT_DIR)
+```
